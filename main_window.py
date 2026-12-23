@@ -144,7 +144,7 @@ class MainWindow(QMainWindow):
         self.timer.setInterval(120)
         self.timer.timeout.connect(self._tick)
 
-        # 按住说话：全局轮询触发键 + 松开后等译文收尾再写剪贴板
+        # 按住说话：Raw Input 后台监听 + 轮询兜底，松开后等译文收尾再写剪贴板
         self._ptt_timer = QTimer(self)
         self._ptt_timer.setInterval(35)
         self._ptt_timer.timeout.connect(self._poll_ptt_key)
@@ -167,6 +167,10 @@ class MainWindow(QMainWindow):
         self._popup_timer.setInterval(100)
         self._popup_timer.timeout.connect(self._sync_popup_state)
         self._popup_timer.start()
+
+        # 全局触发键：Raw Input 后台监听（游戏在前台也能收到按下/松开），GetAsyncKeyState 轮询兜底
+        self._raw_input_ok = hotkey.start_listener()
+        log.info("hotkey listener: raw_input=%s elevated=%s", self._raw_input_ok, hotkey.is_elevated())
 
         self._build_tray()
         self._set_status("idle", "未开始")
@@ -946,9 +950,15 @@ class MainWindow(QMainWindow):
         self.voice_mode_seg2 = Segmented(["按住说话", "常开翻译"], index=0 if self._voice_input_mode() == "ptt" else 1)
         self.voice_mode_seg2.setToolTip("按住说话：连接常驻，按住触发键才发送音频，松开把这段外语复制到剪贴板；常开：一直采集并翻译")
         self.btn_ptt_key = Btn(self._ptt_key_name(), "standard", height=30, padx=12)
-        self.btn_ptt_key.setToolTip("点击后按下新的触发键（Esc 取消）；全局生效，游戏窗口在前台也能用")
-        cv.addWidget(self._row("触发方式", "按住说话：按住触发键才翻译，松开复制外语；常开：一直翻译",
-                               [self.btn_ptt_key, self.voice_mode_seg2]))
+        self.btn_ptt_key.setToolTip("点击后按下新的触发键（Esc 取消）；Raw Input 后台监听，游戏窗口在前台也能用")
+        ptt_row = [self.btn_ptt_key, self.voice_mode_seg2]
+        self.btn_admin = None
+        if not hotkey.is_elevated():
+            # 游戏/反作弊以管理员权限运行时，普通权限进程可能读不到按键：给一个一键提权重启
+            self.btn_admin = Btn("管理员重启", "subtle", height=30, padx=10)
+            self.btn_admin.setToolTip("游戏在前台时按住说话无效？点此以管理员身份重启 KOEVRA（会弹 UAC 确认）")
+            ptt_row.append(self.btn_admin)
+        cv.addWidget(self._row("触发方式", "按住说话：按住触发键才翻译，松开复制外语；常开：一直翻译", ptt_row))
         cv.addWidget(self._divider())
         self.voice_info_out = QLabel("独立悬浮窗 · 外语文字")
         self.voice_info_out.setFont(font_ui(9))
@@ -1436,7 +1446,7 @@ class MainWindow(QMainWindow):
                                                             st["font_size"], lambda x: f"{x}px", self._on_font)
         cv.addWidget(row)
         cv.addWidget(self._divider())
-        self.sl_lines, row, self.lab_lines = self._slider_row("显示行数", "悬浮窗最多保留几句译文", 1, 5,
+        self.sl_lines, row, self.lab_lines = self._slider_row("显示行数", "悬浮窗最多显示几行文字（译文 + 原文合计，自动换行也计入）；设为 1 只显示译文", 1, 5,
                                                               st["max_lines"], lambda x: f"{x} 行", self._on_lines)
         cv.addWidget(row)
         cv.addWidget(self._divider())
@@ -1567,6 +1577,7 @@ class MainWindow(QMainWindow):
             "常见问题",
             "反复「重连中…」：检查到 generativelanguage.googleapis.com 的网络<br>"
             "字幕不出现：看「音频电平」条是否随声音跳动，确认音频来源选对<br>"
+            "游戏里按住说话没反应：先点 03 页「管理员重启」以管理员身份运行（游戏/反作弊权限更高时 Windows 会屏蔽普通权限读键）；仍不行再换触发键<br>"
             "字幕跑出屏幕：删掉 config.json 里的 overlay_x、overlay_y（中翻外为 voice_overlay_x、voice_overlay_y）后重启<br>"
             "会话到期：程序会自动续接，无需操作"))
         cv.addSpacing(10)
@@ -2061,6 +2072,8 @@ class MainWindow(QMainWindow):
         self.voice_mic_combo2.activated.connect(self._on_voice_mic_activated)
         self.voice_mode_seg2.changed.connect(self._on_voice_mode_changed)
         self.btn_ptt_key.clicked.connect(self._start_ptt_key_capture)
+        if self.btn_admin is not None:
+            self.btn_admin.clicked.connect(self._on_admin_restart)
         self.btn_sub_start.clicked.connect(self._start_sub)
         self.btn_sub_stop.clicked.connect(self._stop_sub)
         self.btn_voice_start.clicked.connect(self._start_voice)
@@ -2158,6 +2171,7 @@ class MainWindow(QMainWindow):
             self.voice_buf.set_max_lines(v)
         else:
             self.buf.set_max_lines(v)
+        self._apply_overlay_style()   # 预览中也能立刻按新行数重排
         self._refresh_overlay()
         save_config(self.cfg)
 
@@ -2619,11 +2633,13 @@ class MainWindow(QMainWindow):
 
     def _quit(self):
         self._stop()
+        hotkey.stop_listener()
         self.tray.hide()
         QApplication.quit()
 
     def closeEvent(self, e):  # noqa: N802
         self._stop()
+        hotkey.stop_listener()
         self.tray.hide()
         e.accept()
         QApplication.quit()
@@ -3029,6 +3045,27 @@ class MainWindow(QMainWindow):
         save_config(self.cfg)
         log.info("voice_input_mode -> %s", mode)
         self._sync_voice_mode()
+
+    def _on_admin_restart(self):
+        """以管理员身份重新启动：用于游戏/反作弊权限更高、普通权限读不到触发键的情况。"""
+        if hotkey.is_elevated():
+            return
+        ret = QMessageBox.question(
+            self, "以管理员身份重启",
+            "游戏运行时（尤其是带反作弊的游戏）可能屏蔽普通权限程序的按键读取，导致按住说话无效。\n\n"
+            "将以管理员身份重新启动 KOEVRA，启动时会弹出 Windows 权限确认；当前窗口会关闭，正在进行的翻译会停止。是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+        self._stop()
+        if hotkey.relaunch_as_admin():
+            self.tray.hide()
+            QApplication.quit()
+        else:
+            QMessageBox.information(
+                self, "未获得管理员权限",
+                "没有启动管理员实例（可能取消了 UAC 确认），KOEVRA 继续以当前权限运行。")
 
     def _start_ptt_key_capture(self):
         if self.voice_running or self._capturing_ptt:

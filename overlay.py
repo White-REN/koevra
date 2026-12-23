@@ -7,12 +7,50 @@
 两个窗口完全独立：各自的位置（overlay_x/y 与 voice_overlay_x/y）、宽度、不透明度、
 字号、原文/假名开关都取自各自的样式（cfg["styles"][kind]），互不挤压；
 锁定状态鼠标穿透，解除锁定后可用鼠标拖动，松开时把新位置写回配置。
+
+行数是硬约束：`max_lines` = 悬浮窗最多显示的视觉行数（译文自动换行 + 原文小字合计，
+假名附在同一行内不另计）；超出时从最旧的行开始丢，始终保留最新内容。原文小字最多 1 行，
+行数上限为 1 时只显示译文。
 """
-from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, QRect, QRectF, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen
+from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, QRectF, Signal
+from PySide6.QtGui import (
+    QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen, QTextLayout, QTextOption,
+)
 from PySide6.QtWidgets import QWidget
 
 from furigana import segments as ruby_segments
+
+
+def _wrap_plain(text, font, inner_w):
+    """按字体与可用宽度把纯文本拆成视觉行（与最终绘制完全一致，不依赖 drawText 自己换行）。"""
+    out = []
+    for para in str(text or "").split("\n"):
+        if not para:
+            out.append("")
+            continue
+        layout = QTextLayout(para, font)
+        opt = QTextOption()
+        opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(opt)
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(float(inner_w))
+            start = line.textStart()
+            out.append(para[start:start + line.textLength()].rstrip())
+        layout.endLayout()
+    return out
+
+
+def _ellipsis_tail(text, font, inner_w):
+    """只留一行末尾，放不下时去掉开头并加 …（原文小字被截断时用）。"""
+    fm = QFontMetrics(font)
+    t = str(text or "")
+    while t and fm.horizontalAdvance("…" + t) > inner_w:
+        t = t[1:]
+    return "…" + t
 
 
 class SubtitleOverlay(QWidget):
@@ -248,37 +286,96 @@ class SubtitleOverlay(QWidget):
     def _layout(self, width):
         style = self._style()
         f_dst, f_src, f_ruby, f_ruby_dst = self._fonts()
-        use_ruby = self.kind == "sub" and bool(style.get("furigana", True))  # 非日语文本没有汉字，自然不会有注音
+        max_lines = max(1, int(style.get("max_lines", 3) or 3))
         inner_w = max(140, width - 2 * self.PAD_X)
-        flags = int(Qt.TextWordWrap | Qt.AlignLeft)
+        fm_dst = QFontMetrics(f_dst)
+        fm_src = QFontMetrics(f_src)
+        fm_ruby = QFontMetrics(f_ruby)
+        fm_rd = QFontMetrics(f_ruby_dst)
+        dst_lh = fm_dst.ascent() + fm_dst.descent()
+        src_lh = fm_src.ascent() + fm_src.descent()
+        blocks = self._blocks()
+        dst_blocks = [(k, t, live) for k, t, live in blocks
+                      if k in ("dst", "vdst", "vdst_ruby")]
+        src_blocks = [(k, t, live) for k, t, live in blocks
+                      if k in ("src", "src_plain", "vsrc")]
+
+        # 1) 译文拆成视觉行；超过上限时丢掉最旧的行，保留最新 / 正在增长的部分
+        dst_rows = []
+        if dst_blocks:
+            dst_kind = dst_blocks[0][0]
+            if dst_kind == "vdst_ruby":
+                for _k, t, live in dst_blocks:
+                    rlines, _h = self._ruby_lines(t, inner_w, f_dst, f_ruby_dst)
+                    for ln in rlines:
+                        dst_rows.append({"kind": "vdst_ruby", "line": ln, "live": live})
+            else:
+                for k, t, live in dst_blocks:
+                    for ln in _wrap_plain(t, f_dst, inner_w):
+                        if ln:
+                            dst_rows.append({"kind": k, "text": ln, "live": live})
+
+        # 2) 原文小字最多占 1 行（行数上限 >= 2 时给它留 1 行；=1 时只显示译文）
+        src_kind, src_text, src_live = (src_blocks[-1] if src_blocks else (None, "", False))
+        show_src = bool(src_text) and bool(style.get("show_source", True)) and max_lines >= 2
+        dst_budget = max(1, max_lines - (1 if show_src else 0))
+        if len(dst_rows) > dst_budget:
+            dst_rows = dst_rows[-dst_budget:]
+
         items = []
         y = self.PAD_Y
-        for kind, text, live in self._blocks():
-            if kind == "src":
-                if items:
-                    y += self.GAP_SRCLINE
-                if use_ruby:
-                    lines, h = self._ruby_lines(text, inner_w, f_src, f_ruby)
-                    items.append({"kind": "src", "lines": lines, "y": y, "h": h, "live": live})
-                else:
-                    h = QFontMetrics(f_src).boundingRect(QRect(0, 0, inner_w, 100000), flags, text).height()
-                    items.append({"kind": "src_plain", "text": text, "y": y, "h": h, "live": live})
-            elif kind == "vsrc":
-                if items:
-                    y += self.GAP_SRCLINE
-                h = QFontMetrics(f_src).boundingRect(QRect(0, 0, inner_w, 100000), flags, text).height()
-                items.append({"kind": "vsrc", "text": text, "y": y, "h": h, "live": live})
-            elif kind == "vdst_ruby":
-                lines, h = self._ruby_lines(text, inner_w, f_dst, f_ruby_dst)
-                items.append({"kind": "vdst_ruby", "lines": lines, "y": y, "h": h, "live": live})
+        if dst_rows:
+            kind = dst_rows[0]["kind"]
+            if kind == "vdst_ruby":
+                rows = []
+                total_h = 0
+                for r in dst_rows:
+                    has_ruby = any(seg["ruby"] for seg in r["line"])
+                    rh = ((fm_rd.ascent() + fm_rd.descent() + self.GAP_RUBY)
+                          if has_ruby else 0) + dst_lh
+                    rows.append({"line": r["line"], "live": r["live"], "top": total_h})
+                    total_h += rh
+                items.append({"kind": "vdst_ruby", "rows": rows, "y": y, "h": total_h})
             else:
-                h = QFontMetrics(f_dst).boundingRect(QRect(0, 0, inner_w, 100000), flags, text).height()
-                items.append({"kind": kind, "text": text, "y": y, "h": h, "live": live})
-            y += h + self.GAP_BLOCK
-        if items:
-            y -= self.GAP_BLOCK
+                rows = [{"text": r["text"], "live": r["live"]} for r in dst_rows]
+                total_h = dst_lh * len(rows)
+                items.append({"kind": kind, "rows": rows, "y": y, "h": total_h})
+            y += total_h
+
+        if show_src:
+            if items:
+                y += self.GAP_SRCLINE
+            ruby_src = (src_kind == "src") and bool(style.get("furigana", True))
+            if ruby_src:
+                rlines, _h = self._ruby_lines(src_text, inner_w, f_src, f_ruby)
+                truncated = len(rlines) > 1
+                row = list(rlines[-1]) if rlines else []
+                if truncated:
+                    row = self._ellipsis_ruby_row(row, inner_w, fm_src)
+                has_ruby = any(seg["ruby"] for seg in row)
+                rh = ((fm_ruby.ascent() + fm_ruby.descent() + self.GAP_RUBY)
+                      if has_ruby else 0) + src_lh
+                items.append({"kind": "src", "line": row, "live": src_live,
+                              "y": y, "h": rh})
+            else:
+                lines = [ln for ln in _wrap_plain(src_text, f_src, inner_w) if ln]
+                truncated = len(lines) > 1
+                ln = lines[-1] if lines else ""
+                if truncated:
+                    ln = _ellipsis_tail(ln, f_src, inner_w)
+                items.append({"kind": "vsrc" if src_kind == "vsrc" else "src_plain",
+                              "text": ln, "live": src_live, "y": y, "h": src_lh})
+            y += items[-1]["h"]
         height = max(44, y + self.PAD_Y)
         return items, height
+
+    def _ellipsis_ruby_row(self, row, inner_w, fm_base):
+        """原文假名行只留最后一行时，前面加 … 并裁掉放不下的整段。"""
+        ew = float(fm_base.horizontalAdvance("…"))
+        segs = list(row)
+        while segs and sum(s["w"] for s in segs) + ew > inner_w:
+            segs.pop(0)
+        return [{"base": "…", "ruby": "", "bw": ew, "rw": 0.0, "w": ew}] + segs
 
     def _recalc(self, keep_bottom=True):
         geo = self.geometry()
@@ -328,60 +425,61 @@ class SubtitleOverlay(QWidget):
         fm_src = QFontMetrics(f_src)
         fm_r = QFontMetrics(f_ruby)
         fm_rd = QFontMetrics(f_ruby_dst)
-        inner_w = self.width() - 2 * self.PAD_X
-        flags = int(Qt.TextWordWrap | Qt.AlignLeft)
+        dst_lh = fm_dst.ascent() + fm_dst.descent()
+        x = self.PAD_X
         for it in self._items:
-            if it["kind"] in ("dst", "vdst"):
+            kind = it["kind"]
+            if kind in ("dst", "vdst"):
                 p.setFont(f_dst)
-                alpha = 255 if it["live"] else 228
-                rect = QRect(self.PAD_X, it["y"], inner_w, it["h"] + 4)
-                p.setPen(QColor(0, 0, 0, 165))
-                p.drawText(rect.translated(0, 1), flags, it["text"])
-                p.setPen(QColor(255, 255, 255, alpha))
-                p.drawText(rect, flags, it["text"])
-            elif it["kind"] in ("src_plain", "vsrc"):
+                for i, r in enumerate(it["rows"]):
+                    alpha = 255 if r["live"] else 228
+                    ty = it["y"] + i * dst_lh + fm_dst.ascent()
+                    p.setPen(QColor(0, 0, 0, 165))
+                    p.drawText(x, ty + 1, r["text"])
+                    p.setPen(QColor(255, 255, 255, alpha))
+                    p.drawText(x, ty, r["text"])
+            elif kind in ("src_plain", "vsrc"):
                 p.setFont(f_src)
-                rect = QRect(self.PAD_X, it["y"], inner_w, it["h"] + 4)
+                ty = it["y"] + fm_src.ascent()
                 p.setPen(QColor(0, 0, 0, 150))
-                p.drawText(rect.translated(0, 1), flags, it["text"])
+                p.drawText(x, ty + 1, it["text"])
                 p.setPen(QColor(255, 255, 255, 205 if it["live"] else 170))
-                p.drawText(rect, flags, it["text"])
-            elif it["kind"] == "vdst_ruby":
-                self._paint_ruby(p, it, f_dst, f_ruby_dst, fm_dst, fm_rd,
-                                 base_a=255 if it["live"] else 228, ruby_a=215 if it["live"] else 185)
-            else:
-                self._paint_ruby(p, it, f_src, f_ruby, fm_src, fm_r,
-                                 base_a=205 if it["live"] else 170, ruby_a=190 if it["live"] else 150)
-
-    def _paint_ruby(self, p, it, f_base, f_ruby, fm_b, fm_r, base_a=205, ruby_a=190):
-        """逐行绘制带假名注音的文本：假名居中挂在汉字上方，其余文字同基线。"""
-        f_src = f_base
-        y = float(it["y"])
-        ruby_h = fm_r.ascent() + fm_r.descent()
-        gap = self.GAP_RUBY
-        for line in it["lines"]:
-            has_ruby = any(seg["ruby"] for seg in line)
-            top = (ruby_h + gap) if has_ruby else 0
-            base_y = y + top + fm_b.ascent()
-            x = float(self.PAD_X)
-            for seg in line:
-                w = seg["w"]
-                if seg["ruby"]:
-                    p.setFont(f_ruby)
-                    rx = x + (w - seg["rw"]) / 2.0
-                    ry = base_y - fm_b.ascent() - gap - fm_r.descent()
-                    p.setPen(QColor(0, 0, 0, 150))
-                    p.drawText(rx, ry + 1.0, seg["ruby"])
-                    p.setPen(QColor(255, 255, 255, ruby_a))
-                    p.drawText(rx, ry, seg["ruby"])
+                p.drawText(x, ty, it["text"])
+            elif kind == "vdst_ruby":
+                p.setFont(f_dst)
+                for r in it["rows"]:
+                    self._paint_ruby_line(
+                        p, r["line"], it["y"] + r["top"], f_dst, f_ruby_dst, fm_dst, fm_rd,
+                        base_a=255 if r["live"] else 228, ruby_a=215 if r["live"] else 185)
+            else:  # src：日语原文带假名注音
                 p.setFont(f_src)
-                bx = x + (w - seg["bw"]) / 2.0
+                self._paint_ruby_line(
+                    p, it["line"], it["y"], f_src, f_ruby, fm_src, fm_r,
+                    base_a=205 if it["live"] else 170, ruby_a=190 if it["live"] else 150)
+
+    def _paint_ruby_line(self, p, line, y, f_base, f_ruby, fm_b, fm_r, base_a=205, ruby_a=190):
+        """逐行绘制带假名注音的文本：假名居中挂在汉字上方，其余文字同基线。"""
+        has_ruby = any(seg["ruby"] for seg in line)
+        top = (fm_r.ascent() + fm_r.descent() + self.GAP_RUBY) if has_ruby else 0
+        base_y = float(y) + top + fm_b.ascent()
+        x = float(self.PAD_X)
+        for seg in line:
+            w = seg["w"]
+            if seg["ruby"]:
+                p.setFont(f_ruby)
+                rx = x + (w - seg["rw"]) / 2.0
+                ry = base_y - fm_b.ascent() - self.GAP_RUBY - fm_r.descent()
                 p.setPen(QColor(0, 0, 0, 150))
-                p.drawText(bx, base_y + 1.0, seg["base"])
-                p.setPen(QColor(255, 255, 255, base_a))
-                p.drawText(bx, base_y, seg["base"])
-                x += w
-            y += top + fm_b.ascent() + fm_b.descent()
+                p.drawText(rx, ry + 1.0, seg["ruby"])
+                p.setPen(QColor(255, 255, 255, ruby_a))
+                p.drawText(rx, ry, seg["ruby"])
+            p.setFont(f_base)
+            bx = x + (w - seg["bw"]) / 2.0
+            p.setPen(QColor(0, 0, 0, 150))
+            p.drawText(bx, base_y + 1.0, seg["base"])
+            p.setPen(QColor(255, 255, 255, base_a))
+            p.drawText(bx, base_y, seg["base"])
+            x += w
 
     # ---------- 拖动 ----------
     def mousePressEvent(self, e):  # noqa: N802

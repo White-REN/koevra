@@ -97,7 +97,7 @@ DEFAULT_SYSTEM_PROMPT = DEFAULT_PROMPT_GAME
 STYLE_KEYS = ("font_size", "max_lines", "bg_opacity", "overlay_width", "show_source", "furigana")
 STYLE_DEFAULTS = {
     "font_size": 22,        # 主体字号（像素）
-    "max_lines": 3,         # 悬浮窗最多保留几句译文
+    "max_lines": 3,         # 悬浮窗最多显示几行文字（译文 + 原文合计，自动换行也计入）
     "bg_opacity": 55,       # 背景不透明度（%）
     "overlay_width": 760,   # 悬浮窗宽度（像素）
     "show_source": True,    # 是否显示原文小字
