@@ -1,0 +1,401 @@
+# -*- coding: utf-8 -*-
+"""置顶、半透明、可鼠标穿透的字幕悬浮窗（每个方向一个独立窗口）。
+
+- 外翻中（kind="sub"）：对方语音的中文译文大字 + 原文小字（日语带假名注音）
+- 中翻外（kind="voice"）：你说的中文翻成外语大字 + 中文原话小字
+
+两个窗口完全独立：各自的位置（overlay_x/y 与 voice_overlay_x/y）、宽度、不透明度、
+字号、原文/假名开关都取自各自的样式（cfg["styles"][kind]），互不挤压；
+锁定状态鼠标穿透，解除锁定后可用鼠标拖动，松开时把新位置写回配置。
+"""
+from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, QRect, QRectF, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen
+from PySide6.QtWidgets import QWidget
+
+from furigana import segments as ruby_segments
+
+
+class SubtitleOverlay(QWidget):
+    geometry_changed = Signal(int, int, int)  # x, y, width
+
+    PAD_X = 22
+    PAD_Y = 14
+    GAP_SRC = 6
+    GAP_BLOCK = 10
+    GAP_SRCLINE = 12
+    GAP_RUBY = 2
+    BOTTOM_MARGIN = {"sub": 130, "voice": 130 + 170}   # 首次出现的默认离屏底距离
+
+    def __init__(self, cfg, kind="sub"):
+        super().__init__(None)
+        self.cfg = cfg
+        self.kind = "voice" if kind == "voice" else "sub"
+        self.locked = True
+        self._lines = []       # 已收尾的译文行
+        self._dst_cur = ""     # 正在增长的译文
+        self._src_tail = ""    # 底部原文小字（外翻中=原文；中翻外=中文原话）
+        self._items = []
+        self._height = 48
+        self._width = self._style_width()
+        self._bg_opacity = self._style_opacity()
+        self._drag_offset = None
+        self._preview = None   # dict(lines=[...], dst=..., src=...) 或 None
+        self._placeholder = ""   # 启动后的待命提示（如「待命」），有实录内容时不显示
+        self._placeholder_t = 0.0
+
+        self._ph_anim = QPropertyAnimation(self, b"placeholder_t", self)
+        self._ph_anim.setDuration(1500)
+        self._ph_anim.setLoopCount(-1)
+        self._ph_anim.setEasingCurve(QEasingCurve.Type.InOutSine)
+        self._ph_anim.setKeyValues([(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)])
+
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setWindowTitle("KOEVRA")
+        self._apply_flags(keep_geometry=False, show=False)
+        self._place_initial()
+        self._recalc(keep_bottom=False)
+
+    # ---------- 窗口属性 ----------
+    def _apply_flags(self, keep_geometry=True, show=True):
+        geo = self.geometry() if keep_geometry else None
+        flags = (Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
+                 | Qt.WindowDoesNotAcceptFocus)
+        if self.locked:
+            flags |= Qt.WindowTransparentForInput
+        self.setWindowFlags(flags)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        if geo is not None:
+            self.setGeometry(geo)
+        if show:
+            self.show()
+
+    def _get_ph_t(self) -> float:
+        return self._placeholder_t
+
+    def _set_ph_t(self, v: float) -> None:
+        self._placeholder_t = float(v)
+        self.update()
+
+    placeholder_t = Property(float, _get_ph_t, _set_ph_t)
+
+    def set_placeholder(self, text):
+        """待命提示（开始翻译后、第一句字幕出来前显示）；传空字符串清除。"""
+        text = text or ""
+        if text == self._placeholder:
+            return
+        self._placeholder = text
+        if text:
+            self._ph_anim.start()
+        else:
+            self._ph_anim.stop()
+            self._placeholder_t = 0.0
+        self._sync_visibility()
+        self.update()
+
+    def _sync_visibility(self):
+        """锁定且没有内容（也没有待命提示）时自动隐藏，不在屏幕上留一个空黑框。"""
+        if self._items or self._placeholder or not self.locked:
+            if not self.isVisible():
+                self.show()
+        else:
+            if self.isVisible():
+                self.hide()
+
+    def set_locked(self, locked):
+        locked = bool(locked)
+        if locked == self.locked:
+            return
+        geo = self.geometry()
+        self.locked = locked
+        self._apply_flags(keep_geometry=False)
+        self.setGeometry(geo)
+        self._recalc(keep_bottom=False)
+        self._sync_visibility()
+        self.update()
+
+    def _pos_keys(self):
+        return ("voice_overlay_x", "voice_overlay_y") if self.kind == "voice" else ("overlay_x", "overlay_y")
+
+    def _place_initial(self):
+        scr = QGuiApplication.primaryScreen().availableGeometry()
+        kx, ky = self._pos_keys()
+        x = self.cfg.get(kx)
+        y = self.cfg.get(ky)
+        if x is None or y is None:
+            x = scr.x() + (scr.width() - self._width) // 2
+            y = scr.y() + scr.height() - self._height - self.BOTTOM_MARGIN[self.kind]
+        self.move(int(x), int(y))
+
+    # ---------- 内容 ----------
+    def set_content(self, dst_lines, dst_cur, src_tail):
+        dst_lines = list(dst_lines or [])
+        dst_cur = dst_cur or ""
+        src_tail = src_tail or ""
+        if dst_lines == self._lines and dst_cur == self._dst_cur and src_tail == self._src_tail:
+            return
+        self._lines = dst_lines
+        self._dst_cur = dst_cur
+        self._src_tail = src_tail
+        self._recalc(keep_bottom=True)
+        self._sync_visibility()
+        self.update()
+
+    def set_voice_content(self, v_lines, v_cur, v_src):
+        """旧接口名，等价于 set_content：语音窗口传入外语译文与中文原话。"""
+        self.set_content(v_lines, v_cur, v_src)
+
+    def set_preview(self, preview):
+        """preview: dict(lines=[str], dst=str, src=str, kind="sub"|"voice") 或 None；kind 不匹配的预览忽略。"""
+        if preview is not None and preview.get("kind") not in (None, self.kind):
+            return
+        self._preview = preview
+        self._recalc(keep_bottom=True)
+        self._sync_visibility()
+        self.update()
+
+    def apply_style(self):
+        self._recalc(keep_bottom=True)
+        self.update()
+
+    # ---------- 样式（取本方向那一套；旧版平铺配置回退到 cfg 顶层） ----------
+    def _style(self):
+        styles = self.cfg.get("styles")
+        if isinstance(styles, dict):
+            st = styles.get(self.kind)
+            if isinstance(st, dict):
+                return st
+        return self.cfg
+
+    def _style_width(self):
+        return int(self._style().get("overlay_width", 760))
+
+    def _style_opacity(self):
+        return max(0, min(100, int(self._style().get("bg_opacity", 55))))
+
+    # ---------- 排版 ----------
+    def _fonts(self):
+        style = self._style()
+        size = max(10, int(style.get("font_size", 22)))
+        f_dst = QFont("Microsoft YaHei UI", size)
+        f_dst.setWeight(QFont.Weight.DemiBold)
+        src_size = max(9, size - 7)
+        f_src = QFont("Yu Gothic UI", src_size)
+        f_ruby = QFont("Yu Gothic UI", max(8, int(round(src_size * 0.62))))
+        f_ruby_dst = QFont("Yu Gothic UI", max(8, int(round(size * 0.46))))   # 中翻外日语译文汉字上方的假名
+        f_ruby_dst.setWeight(QFont.Weight.Normal)
+        return f_dst, f_src, f_ruby, f_ruby_dst
+
+    def _voice_ruby(self):
+        """中翻外：译文是日语且开了假名注音时，给译文汉字上方标假名。"""
+        if self.kind != "voice":
+            return False
+        if not bool(self._style().get("furigana", True)):
+            return False
+        return self.cfg.get("voice_target", "ja-JP") == "ja-JP"
+
+    def _blocks(self):
+        """返回 [(kind, text, live)]；外翻中 dst/src，中翻外 vdst(_ruby)/vsrc。"""
+        if self.kind == "voice":
+            dst_kind = "vdst_ruby" if self._voice_ruby() else "vdst"
+            src_kind = "vsrc"
+        else:
+            dst_kind, src_kind = "dst", "src"
+        if self._preview is not None:
+            lines = list(self._preview.get("lines", []))
+            cur = self._preview.get("dst", "")
+            src = self._preview.get("src", "")
+        else:
+            lines, cur, src = list(self._lines), self._dst_cur, self._src_tail
+        blocks = []
+        blocks.extend((dst_kind, t, False) for t in lines if t)
+        if cur:
+            blocks.append((dst_kind, cur, True))
+        if src and bool(self._style().get("show_source", True)):
+            blocks.append((src_kind, src, True))
+        return blocks
+
+    def _ruby_lines(self, text, inner_w, f_base, f_ruby):
+        """把日语原文按假名注音片段排成多行，返回 (lines, 总高度)。"""
+        fm_b = QFontMetrics(f_base)
+        fm_r = QFontMetrics(f_ruby)
+        lines = []
+        cur = []
+        cur_w = 0.0
+        for base, ruby in ruby_segments(text):
+            if not base and not ruby:
+                continue
+            bw = float(fm_b.horizontalAdvance(base))
+            rw = float(fm_r.horizontalAdvance(ruby)) if ruby else 0.0
+            w = max(bw, rw)
+            if cur and cur_w + w > inner_w:
+                lines.append(cur)
+                cur = []
+                cur_w = 0.0
+            cur.append({"base": base, "ruby": ruby, "bw": bw, "rw": rw, "w": w})
+            cur_w += w
+        if cur:
+            lines.append(cur)
+        ruby_h = fm_r.ascent() + fm_r.descent()
+        line_base = fm_b.ascent() + fm_b.descent()
+        total = 0
+        for line in lines:
+            has_ruby = any(s["ruby"] for s in line)
+            total += (ruby_h + self.GAP_RUBY if has_ruby else 0) + line_base
+        return lines, max(1, total)
+
+    def _layout(self, width):
+        style = self._style()
+        f_dst, f_src, f_ruby, f_ruby_dst = self._fonts()
+        use_ruby = self.kind == "sub" and bool(style.get("furigana", True))  # 非日语文本没有汉字，自然不会有注音
+        inner_w = max(140, width - 2 * self.PAD_X)
+        flags = int(Qt.TextWordWrap | Qt.AlignLeft)
+        items = []
+        y = self.PAD_Y
+        for kind, text, live in self._blocks():
+            if kind == "src":
+                if items:
+                    y += self.GAP_SRCLINE
+                if use_ruby:
+                    lines, h = self._ruby_lines(text, inner_w, f_src, f_ruby)
+                    items.append({"kind": "src", "lines": lines, "y": y, "h": h, "live": live})
+                else:
+                    h = QFontMetrics(f_src).boundingRect(QRect(0, 0, inner_w, 100000), flags, text).height()
+                    items.append({"kind": "src_plain", "text": text, "y": y, "h": h, "live": live})
+            elif kind == "vsrc":
+                if items:
+                    y += self.GAP_SRCLINE
+                h = QFontMetrics(f_src).boundingRect(QRect(0, 0, inner_w, 100000), flags, text).height()
+                items.append({"kind": "vsrc", "text": text, "y": y, "h": h, "live": live})
+            elif kind == "vdst_ruby":
+                lines, h = self._ruby_lines(text, inner_w, f_dst, f_ruby_dst)
+                items.append({"kind": "vdst_ruby", "lines": lines, "y": y, "h": h, "live": live})
+            else:
+                h = QFontMetrics(f_dst).boundingRect(QRect(0, 0, inner_w, 100000), flags, text).height()
+                items.append({"kind": kind, "text": text, "y": y, "h": h, "live": live})
+            y += h + self.GAP_BLOCK
+        if items:
+            y -= self.GAP_BLOCK
+        height = max(44, y + self.PAD_Y)
+        return items, height
+
+    def _recalc(self, keep_bottom=True):
+        geo = self.geometry()
+        bottom = geo.y() + geo.height()
+        width = self._style_width()
+        self._width = width
+        self._bg_opacity = self._style_opacity()
+        items, h = self._layout(width)
+        self._items = items
+        self._height = h
+        self.setFixedSize(width, h)
+        if keep_bottom:
+            self.move(geo.x(), bottom - h)
+        else:
+            self.move(geo.x(), geo.y())
+
+    # ---------- 绘制 ----------
+    def paintEvent(self, event):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        r = QRectF(0.5, 0.5, self.width() - 1.0, self.height() - 1.0)
+        opacity = max(0, min(100, int(self._bg_opacity)))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(8, 10, 16, int(255 * opacity / 100)))
+        p.drawRoundedRect(r, 14, 14)
+        if not self.locked:
+            p.setPen(QPen(QColor(76, 141, 255, 235), 1.2, Qt.DashLine))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(r, 14, 14)
+
+        f_dst, f_src, f_ruby, f_ruby_dst = self._fonts()
+        if not self._items:
+            if not self.locked:
+                p.setFont(f_dst)
+                p.setPen(QColor(255, 255, 255, 210))
+                p.drawText(self.rect(), int(Qt.AlignCenter), "按住这里拖动字幕框")
+            elif self._placeholder:
+                # 待命：小字居中 + 缓慢呼吸，接到第一句字幕后自动让位
+                p.setFont(f_src)
+                alpha = int(150 + 70 * self._placeholder_t)
+                p.setPen(QColor(255, 255, 255, alpha))
+                p.drawText(self.rect(), int(Qt.AlignCenter), self._placeholder)
+            return
+
+        fm_dst = QFontMetrics(f_dst)
+        fm_src = QFontMetrics(f_src)
+        fm_r = QFontMetrics(f_ruby)
+        fm_rd = QFontMetrics(f_ruby_dst)
+        inner_w = self.width() - 2 * self.PAD_X
+        flags = int(Qt.TextWordWrap | Qt.AlignLeft)
+        for it in self._items:
+            if it["kind"] in ("dst", "vdst"):
+                p.setFont(f_dst)
+                alpha = 255 if it["live"] else 228
+                rect = QRect(self.PAD_X, it["y"], inner_w, it["h"] + 4)
+                p.setPen(QColor(0, 0, 0, 165))
+                p.drawText(rect.translated(0, 1), flags, it["text"])
+                p.setPen(QColor(255, 255, 255, alpha))
+                p.drawText(rect, flags, it["text"])
+            elif it["kind"] in ("src_plain", "vsrc"):
+                p.setFont(f_src)
+                rect = QRect(self.PAD_X, it["y"], inner_w, it["h"] + 4)
+                p.setPen(QColor(0, 0, 0, 150))
+                p.drawText(rect.translated(0, 1), flags, it["text"])
+                p.setPen(QColor(255, 255, 255, 205 if it["live"] else 170))
+                p.drawText(rect, flags, it["text"])
+            elif it["kind"] == "vdst_ruby":
+                self._paint_ruby(p, it, f_dst, f_ruby_dst, fm_dst, fm_rd,
+                                 base_a=255 if it["live"] else 228, ruby_a=215 if it["live"] else 185)
+            else:
+                self._paint_ruby(p, it, f_src, f_ruby, fm_src, fm_r,
+                                 base_a=205 if it["live"] else 170, ruby_a=190 if it["live"] else 150)
+
+    def _paint_ruby(self, p, it, f_base, f_ruby, fm_b, fm_r, base_a=205, ruby_a=190):
+        """逐行绘制带假名注音的文本：假名居中挂在汉字上方，其余文字同基线。"""
+        f_src = f_base
+        y = float(it["y"])
+        ruby_h = fm_r.ascent() + fm_r.descent()
+        gap = self.GAP_RUBY
+        for line in it["lines"]:
+            has_ruby = any(seg["ruby"] for seg in line)
+            top = (ruby_h + gap) if has_ruby else 0
+            base_y = y + top + fm_b.ascent()
+            x = float(self.PAD_X)
+            for seg in line:
+                w = seg["w"]
+                if seg["ruby"]:
+                    p.setFont(f_ruby)
+                    rx = x + (w - seg["rw"]) / 2.0
+                    ry = base_y - fm_b.ascent() - gap - fm_r.descent()
+                    p.setPen(QColor(0, 0, 0, 150))
+                    p.drawText(rx, ry + 1.0, seg["ruby"])
+                    p.setPen(QColor(255, 255, 255, ruby_a))
+                    p.drawText(rx, ry, seg["ruby"])
+                p.setFont(f_src)
+                bx = x + (w - seg["bw"]) / 2.0
+                p.setPen(QColor(0, 0, 0, 150))
+                p.drawText(bx, base_y + 1.0, seg["base"])
+                p.setPen(QColor(255, 255, 255, base_a))
+                p.drawText(bx, base_y, seg["base"])
+                x += w
+            y += top + fm_b.ascent() + fm_b.descent()
+
+    # ---------- 拖动 ----------
+    def mousePressEvent(self, e):  # noqa: N802
+        if self.locked:
+            return
+        if e.button() == Qt.LeftButton:
+            self._drag_offset = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+
+    def mouseMoveEvent(self, e):  # noqa: N802
+        if self.locked or self._drag_offset is None:
+            return
+        self.move(e.globalPosition().toPoint() - self._drag_offset)
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        if self._drag_offset is not None:
+            self._drag_offset = None
+            self.geometry_changed.emit(self.x(), self.y(), self._width)

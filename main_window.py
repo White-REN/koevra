@@ -1,0 +1,2815 @@
+# -*- coding: utf-8 -*-
+"""主控制窗口：Onkoku 风格的侧边栏 + 工作台布局，配色沿用原方案。"""
+import csv
+import json
+import logging
+import os
+import queue
+import time
+from datetime import datetime, timedelta
+
+from PySide6.QtCore import QEvent, Qt, QTimer
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSlider,
+    QSystemTrayIcon, QVBoxLayout, QWidget,
+)
+
+from audio_capture import AudioCapture, list_devices, list_inputs, reset_shared_pyaudio
+from config import (
+    APP_DIR, DEFAULT_PROMPTS, SCENES, STYLE_DEFAULTS, STYLE_TARGETS, VOICE_LANGS, save_config,
+)
+from gemini_live import GeminiLiveClient
+from overlay import SubtitleOverlay
+from signals import AppSignals
+from subtitle import SubtitleBuffer
+from theme import (
+    ACCENT, DANGER, OK, PAGE_PAD, SIDEBAR_W, STROKE_SOFT, TEXT,
+    TEXT_2, TEXT_3, WARN, font_mono, font_ui,
+)
+from ui_widgets import (
+    AnimatedStack, Badge, Bar, BrandMark, Btn, Card, Check, Dot, NavItem, Segmented, SmoothScrollArea,
+)
+
+log = logging.getLogger("valo")
+
+PREVIEW = {
+    "kind": "sub",
+    "lines": ["A点有两个敌人，正在下包。", "我从B主道绕过去，掩护我。"],
+    "dst": "一个敌人，残血。",
+    "src": "敵一人、残りわずか。",
+}
+PREVIEW_VOICE = {
+    "kind": "voice",
+    "lines": ["Aサイトに敵が二人、スパイク設置中。", "Bメインから回り込む、援護して。"],
+    "dst": "敵一人、残りわずか。",
+    "src": "一个敌人，残血。",
+}
+
+NAV = [("01", "实时翻译"), ("02", "外语→中文"), ("03", "中文→外语"), ("04", "字幕记录"), ("05", "设置")]
+PAGE_HISTORY = 3
+PAGE_SETTINGS = 4
+
+HISTORY_PATH = os.path.join(APP_DIR, "history.jsonl")   # 字幕记录存档（JSON Lines）
+HISTORY_DAYS_OPTIONS = [1, 3, 7, 14, 30]                # 保留天数可选档位（默认 7）
+HISTORY_DISPLAY_LIMIT = 300                             # 页面最多渲染最近多少条
+
+_STATUS = {
+    # kind: (圆点色, 状态标签, 侧栏状态字, 侧栏状态色)
+    "idle": (TEXT_3, "IDLE", "READY", TEXT_2),
+    "connecting": (WARN, "CONNECTING", "SYNC", WARN),
+    "ready": (OK, "LIVE", "LIVE", OK),
+    "reconnecting": (WARN, "RECONNECTING", "SYNC", WARN),
+    "error": (DANGER, "ERROR", "ERROR", DANGER),
+    "stopped": (TEXT_3, "IDLE", "READY", TEXT_2),
+}
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, cfg, overlay, signals, icon):
+        super().__init__()
+        self.cfg = cfg
+        self.overlay = overlay                      # 外翻中悬浮窗（中文字幕）
+        self.overlay_v = SubtitleOverlay(cfg, "voice")   # 中翻外悬浮窗（外语译文），独立窗口
+        self._preview_overlay = None
+        self.sig = signals
+        self.icon = icon
+
+        self.audio_q = None
+        self.capture = None
+        self.client = None
+        self.running = False          # 字幕方向（外语 → 中文）是否在跑
+        self.voice_running = False    # 语音输入方向（中文 → 外语）是否在跑
+        self._sub_state = ("idle", "未开始")
+        self._voice_state = ("idle", "未开始")
+        styles = cfg.get("styles") if isinstance(cfg.get("styles"), dict) else {}
+        self.buf = SubtitleBuffer((styles.get("sub") or {}).get("max_lines", cfg.get("max_lines", 3)))
+        self.voice_buf = SubtitleBuffer((styles.get("voice") or {}).get("max_lines", cfg.get("max_lines", 3)))   # 语音输入方向：译文=外语（大字），原文=中文（小字）
+        self._previewing = False
+        self._last_level = 0.0
+        self._glossary_cache = None
+        self._glossary_src = None
+        self._session_t0 = None
+        self._popup_map = {}   # popup view -> (combo, btn, kind)
+        self._popup_seen = {}  # kind -> 最近一次看到列表处于展开状态的时间
+        self._sess_sig = None  # 本次会话专用的信号桥，旧会话的迟到事件会被忽略
+        self._last_capture_restart = 0.0
+        self._capture_restart_times = []
+        # 语音输入（说中文 → 外语译文显示在屏幕上）
+        self._voice_client = None
+        self._voice_sig = None
+        self._voice_capture = None
+        self.voice_q = None
+        self._voice_t0 = None
+        self._last_voice_capture_restart = 0.0
+        self._voice_capture_restart_times = []
+        self._voice_lang_segs = []    # 首页与 03 页的「译成」分段控件（同步）
+        self._voice_mic_combos = []   # 首页与 03 页的麦克风下拉框（同步）
+        self._voice_mic_notes = []
+        self._scene_segs = []         # 首页与 02 页的「使用场景」分段控件（同步）
+        self._device_combos = []      # 首页与 02 页的音频来源下拉框（同步）
+        self._last_voice_level = 0.0
+        # 字幕记录（04 页）：内存里保存最近的记录，同时追加写 history.jsonl
+        self._history = []
+        self._history_dirty = True
+        self._hist_dir = "sub"        # 04 页当前查看的方向：sub 外翻中 / voice 中翻外
+        self._history_load()
+        self.buf.on_final = self._on_sub_line_final
+        self.voice_buf.on_final = self._on_voice_line_final
+
+        self.setWindowTitle("KOEVRA")
+        self.setWindowIcon(icon)
+        self.resize(1000, 720)
+        self.setMinimumSize(940, 680)
+
+        self._build_ui()
+        self._load_to_ui()
+        self._connect_signals()
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(120)
+        self.timer.timeout.connect(self._tick)
+
+        # 字幕记录页在显示时收到新记录：合并 400ms 再刷新列表，避免每句都重建
+        self._hist_refresh_timer = QTimer(self)
+        self._hist_refresh_timer.setSingleShot(True)
+        self._hist_refresh_timer.setInterval(400)
+        self._hist_refresh_timer.timeout.connect(self._refresh_history_if_visible)
+
+        # 轮询下拉列表实际可见性：箭头方向与真实展开状态保持一致
+        self._popup_timer = QTimer(self)
+        self._popup_timer.setInterval(100)
+        self._popup_timer.timeout.connect(self._sync_popup_state)
+        self._popup_timer.start()
+
+        self._build_tray()
+        self._set_status("idle", "未开始")
+        self._set_running_ui(False)
+
+    # ================= 顶部：侧边栏 / 页面骨架 =================
+    def _build_ui(self):
+        root = QWidget()
+        root.setObjectName("root")
+        self.setCentralWidget(root)
+        h = QHBoxLayout(root)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+
+        h.addWidget(self._build_sidebar())
+
+        content = QWidget()
+        content.setObjectName("content")
+        cv = QVBoxLayout(content)
+        cv.setContentsMargins(PAGE_PAD, 22, PAGE_PAD, 12)
+        cv.setSpacing(12)
+
+        self.stack = AnimatedStack()
+        self.stack.addWidget(self._page_live())
+        self.stack.addWidget(self._page_to_zh())
+        self.stack.addWidget(self._page_to_foreign())
+        self.stack.addWidget(self._page_history())
+        self.stack.addWidget(self._page_settings())
+        cv.addWidget(self.stack, 1)
+        cv.addWidget(self._build_footer())
+        h.addWidget(content, 1)
+
+    def _build_sidebar(self):
+        side = QWidget()
+        side.setObjectName("sidebar")
+        side.setFixedWidth(SIDEBAR_W)
+        v = QVBoxLayout(side)
+        v.setContentsMargins(14, 18, 14, 14)
+        v.setSpacing(4)
+
+        brand = QHBoxLayout()
+        brand.setSpacing(10)
+        brand.addWidget(BrandMark(28))
+        bcol = QVBoxLayout()
+        bcol.setSpacing(0)
+        name = QLabel("KOEVRA")
+        name.setFont(font_ui(12, bold=True))
+        name.setStyleSheet(f"color: {TEXT};")
+        sub = QLabel("LIVE TRANSLATE")
+        sub.setFont(font_mono(7, letter_spacing=1.0))
+        sub.setStyleSheet(f"color: {TEXT_3};")
+        bcol.addWidget(name)
+        bcol.addWidget(sub)
+        brand.addLayout(bcol)
+        brand.addStretch(1)
+        v.addLayout(brand)
+        v.addSpacing(22)
+
+        self.nav_items = []
+        for i, (num, label) in enumerate(NAV):
+            item = NavItem(i, num, label)
+            item.clicked.connect(self._on_nav)
+            self.nav_items.append(item)
+            v.addWidget(item)
+        self.nav_items[0].set_active(True)
+
+        v.addStretch(1)
+
+        srow = QHBoxLayout()
+        srow.setSpacing(7)
+        self.side_dot = Dot(TEXT_3)
+        self.side_state = QLabel("READY")
+        self.side_state.setFont(font_mono(8, letter_spacing=1.0))
+        self.side_state.setStyleSheet(f"color: {TEXT_2};")
+        srow.addWidget(self.side_dot)
+        srow.addWidget(self.side_state)
+        srow.addStretch(1)
+        v.addLayout(srow)
+        ver = QLabel("v1.0.0 · GEMINI LIVE")
+        ver.setFont(font_mono(7, letter_spacing=0.5))
+        ver.setStyleSheet(f"color: {TEXT_3};")
+        v.addWidget(ver)
+        return side
+
+    def _build_footer(self):
+        foot = QWidget()
+        h = QHBoxLayout(foot)
+        h.setContentsMargins(0, 0, 0, 0)
+        left = QLabel("© 2026 REN · DeepSeek-V4.1-Flash")
+        left.setFont(font_mono(7, letter_spacing=0.5))
+        left.setStyleSheet(f"color: {TEXT_3};")
+        right = QLabel("CONFIG · config.json")
+        right.setFont(font_mono(7, letter_spacing=0.5))
+        right.setStyleSheet(f"color: {TEXT_3};")
+        h.addWidget(left)
+        h.addStretch(1)
+        h.addWidget(right)
+        return foot
+
+    def _page_header(self, eyebrow, title, sub):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(3)
+        eb = QLabel(eyebrow)
+        eb.setFont(font_mono(8, letter_spacing=1.2))
+        eb.setStyleSheet(f"color: {TEXT_3};")
+        t = QLabel(title)
+        t.setFont(font_ui(17, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        s = QLabel(sub)
+        s.setFont(font_ui(9))
+        s.setStyleSheet(f"color: {TEXT_2};")
+        v.addWidget(eb)
+        v.addWidget(t)
+        v.addWidget(s)
+        return w
+
+    def _divider(self):
+        line = QFrame()
+        line.setFixedHeight(1)
+        line.setStyleSheet(f"background: {STROKE_SOFT}; border: none;")
+        return line
+
+    def _row(self, title, hint="", widgets=None):
+        w = QWidget()
+        w.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 9, 0, 9)
+        h.setSpacing(16)
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        t = QLabel(title)
+        t.setFont(font_ui(10))
+        t.setStyleSheet(f"color: {TEXT};")
+        left.addWidget(t)
+        if hint:
+            hl = QLabel(hint)
+            hl.setFont(font_ui(9))
+            hl.setStyleSheet(f"color: {TEXT_2};")
+            hl.setWordWrap(True)
+            left.addWidget(hl)
+        h.addLayout(left, 1)
+        for wd in (widgets or []):
+            h.addWidget(wd, 0, Qt.AlignmentFlag.AlignVCenter)
+        return w
+
+    # ================= 页面 01：实时翻译 =================
+    def _page_live(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(16)
+        v.addWidget(self._page_header(
+            "WORKBENCH / 01", "实时翻译",
+            "语音实时翻成中文字幕，自动识别语种；游戏报点、直播、视频字幕三种场景可切。"))
+
+        # ---- 一键开翻 ----
+        hero = Card()
+        hv = QVBoxLayout(hero)
+        hv.setContentsMargins(20, 18, 20, 14)
+        hv.setSpacing(12)
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        t = QLabel("一键开翻")
+        t.setFont(font_ui(13, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        d = QLabel("选好音频来源和 API Key，点右边按钮开始；翻译中可随时停止。")
+        d.setFont(font_ui(9))
+        d.setStyleSheet(f"color: {TEXT_2};")
+        left.addWidget(t)
+        left.addWidget(d)
+        top.addLayout(left, 1)
+        self.btn_stop = Btn("停止", "standard", height=36, padx=16)
+        self.btn_start = Btn("开始翻译", "accent", height=36, padx=20)
+        top.addWidget(self.btn_stop)
+        top.addWidget(self.btn_start)
+        hv.addLayout(top)
+        hv.addWidget(self._divider())
+
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        self.status_dot = Dot(TEXT_3)
+        self.status_label = QLabel("未开始")
+        self.status_label.setFont(font_ui(9))
+        self.status_label.setStyleSheet(f"color: {TEXT_2};")
+        self.state_tag = QLabel("IDLE")
+        self.state_tag.setFont(font_mono(8, letter_spacing=1.0))
+        self.state_tag.setStyleSheet(f"color: {TEXT_3};")
+        self.latency_label = QLabel("")
+        self.latency_label.setFont(font_mono(8))
+        self.latency_label.setStyleSheet(f"color: {TEXT_2};")
+        self.latency_label.setToolTip("到 Gemini 服务器的网络往返延迟（WebSocket ping）")
+        self.latency_label.setVisible(False)
+        bot.addWidget(self.status_dot)
+        bot.addWidget(self.status_label, 1)
+        bot.addWidget(self.latency_label)
+        bot.addSpacing(4)
+        bot.addWidget(self.state_tag)
+        hv.addLayout(bot)
+        v.addWidget(hero)
+
+        # ---- 两张并排卡片：音频来源（左）/ 语音输入（右，留给 中文→日语 译音）----
+        grid = QHBoxLayout()
+        grid.setSpacing(16)
+        grid.addWidget(self._card_device(), 1)
+        grid.addWidget(self._card_voice(), 1)
+        v.addLayout(grid)
+
+        # ---- 底部两张状态卡 ----
+        grid2 = QHBoxLayout()
+        grid2.setSpacing(16)
+        grid2.addWidget(self._card_level(), 1)
+        grid2.addWidget(self._card_session(), 1)
+        v.addLayout(grid2)
+        v.addStretch(1)
+        return page
+
+    def _card_head(self, badge_text, title, sub):
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(Badge(badge_text))
+        col = QVBoxLayout()
+        col.setSpacing(1)
+        t = QLabel(title)
+        t.setFont(font_ui(12, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        s = QLabel(sub)
+        s.setFont(font_mono(7, letter_spacing=1.0))
+        s.setStyleSheet(f"color: {TEXT_3};")
+        col.addWidget(t)
+        col.addWidget(s)
+        head.addLayout(col)
+        head.addStretch(1)
+        return head
+
+    def _card_key(self):
+        card = Card()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.key_combo = QComboBox()
+        self.key_combo.setEditable(True)
+        self.key_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.key_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.key_combo.setMinimumContentsLength(10)
+        self.key_combo.setMinimumWidth(110)
+        self.key_combo.lineEdit().setPlaceholderText("粘贴新 Key → 点保存")
+        row.addWidget(self.key_combo, 1)
+        self.btn_key_drop = Btn("", "drop", height=32, padx=8)
+        self.btn_key_drop.setToolTip("展开已保存的 Key 列表")
+        row.addWidget(self.btn_key_drop)
+        self._wire_drop(self.key_combo, self.btn_key_drop, "key")
+        self.btn_save_key = Btn("保存", "standard", height=32, padx=12)
+        row.addWidget(self.btn_save_key)
+        v.addLayout(row)
+
+        self.show_key = Check("显示明文")
+        v.addWidget(self.show_key)
+        hint = QLabel("「保存」把输入框里的 Key 存成一条，之后点右侧箭头切换；Key 明文保存在 config.json。")
+        hint.setFont(font_ui(9))
+        hint.setStyleSheet(f"color: {TEXT_2};")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+        v.addStretch(1)
+        return card
+
+    def _card_device(self):
+        card = Card()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+        v.addLayout(self._card_head("AUD", "音频来源", "WASAPI LOOPBACK"))
+
+        srow = QHBoxLayout()
+        srow.setSpacing(8)
+        slab = QLabel("使用场景")
+        slab.setFont(font_ui(9))
+        slab.setStyleSheet(f"color: {TEXT_2};")
+        self.scene_seg = Segmented([label for _, label in SCENES], index=self._scene_index())
+        self.scene_seg.setToolTip("切换翻译风格：游戏（报点术语）/ 直播（口语自然）/ 视频（完整易读）")
+        self._scene_segs.append(self.scene_seg)
+        srow.addWidget(slab)
+        srow.addStretch(1)
+        srow.addWidget(self.scene_seg)
+        v.addLayout(srow)
+
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.device_combo = QComboBox()
+        self.device_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.device_combo.setMinimumContentsLength(10)
+        self.device_combo.setMinimumWidth(110)
+        row.addWidget(self.device_combo, 1)
+        self.btn_device_drop = Btn("", "drop", height=32, padx=8)
+        self.btn_device_drop.setToolTip("展开音频设备列表")
+        row.addWidget(self.btn_device_drop)
+        self._wire_drop(self.device_combo, self.btn_device_drop, "device")
+        self.device_combo.installEventFilter(self)
+        self._device_combos.append(self.device_combo)
+        self.btn_refresh = Btn("刷新", "standard", height=32, padx=12)
+        row.addWidget(self.btn_refresh)
+        v.addLayout(row)
+
+        hint = QLabel("推荐装 VB-CABLE：游戏语音输出选 CABLE Input，这里选 [电脑声音] CABLE Input，只翻人声不翻枪声和音效。")
+        hint.setFont(font_ui(9))
+        hint.setStyleSheet(f"color: {TEXT_2};")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+        self.device_note = QLabel("")
+        self.device_note.setFont(font_ui(9))
+        self.device_note.setStyleSheet(f"color: {TEXT_3};")
+        self.device_note.setWordWrap(True)
+        v.addWidget(self.device_note)
+        v.addStretch(1)
+        return card
+
+    def _card_voice(self):
+        """主页右卡：语音输入——说中文，翻成外语显示在屏幕上；选译成的语言和说话用的麦克风。"""
+        card = Card()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+        v.addLayout(self._card_head("VOX", "语音输入", "ZH → JA / EN / KO"))
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        lab = QLabel("译成")
+        lab.setFont(font_ui(9))
+        lab.setStyleSheet(f"color: {TEXT_2};")
+        self.voice_lang_seg = Segmented([label for _, label in VOICE_LANGS], index=self._voice_lang_index())
+        self.voice_lang_seg.setToolTip("把你说的中文译成哪种语言显示在屏幕上（外语大字在上、中文小字在下）")
+        row.addWidget(lab)
+        row.addStretch(1)
+        row.addWidget(self.voice_lang_seg)
+        v.addLayout(row)
+
+        mrow = QHBoxLayout()
+        mrow.setSpacing(6)
+        self.voice_mic_combo = QComboBox()
+        self.voice_mic_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.voice_mic_combo.setMinimumContentsLength(10)
+        self.voice_mic_combo.setMinimumWidth(110)
+        self.voice_mic_combo.installEventFilter(self)
+        mrow.addWidget(self.voice_mic_combo, 1)
+        self.btn_voice_mic_drop = Btn("", "drop", height=32, padx=8)
+        self.btn_voice_mic_drop.setToolTip("展开麦克风列表")
+        mrow.addWidget(self.btn_voice_mic_drop)
+        self._wire_drop(self.voice_mic_combo, self.btn_voice_mic_drop, "voicemic")
+        self.btn_voice_mic_refresh = Btn("刷新", "standard", height=32, padx=12)
+        mrow.addWidget(self.btn_voice_mic_refresh)
+        v.addLayout(mrow)
+
+        hint = QLabel("选你说话用的麦克风（★ 是系统默认输入）。点「开始翻译」后常开采集，你说的中文实时翻成外语显示在上方。")
+        hint.setFont(font_ui(9))
+        hint.setStyleSheet(f"color: {TEXT_2};")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
+        self.voice_mic_note = QLabel("")
+        self.voice_mic_note.setFont(font_ui(9))
+        self.voice_mic_note.setStyleSheet(f"color: {TEXT_3};")
+        self.voice_mic_note.setWordWrap(True)
+        v.addWidget(self.voice_mic_note)
+        self._voice_lang_segs.append(self.voice_lang_seg)
+        self._voice_mic_combos.append(self.voice_mic_combo)
+        self._voice_mic_notes.append(self.voice_mic_note)
+        v.addStretch(1)
+        return card
+
+    def _level_card(self, tag="WASAPI · 16K"):
+        """「音频电平」卡（02 / 03 页共用）：返回 (卡片, 进度条, 百分比, 说明)。"""
+        card = Card()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 14, 18, 14)
+        v.setSpacing(9)
+        head = QHBoxLayout()
+        t = QLabel("音频电平")
+        t.setFont(font_ui(10, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        s = QLabel(tag)
+        s.setFont(font_mono(7, letter_spacing=1.0))
+        s.setStyleSheet(f"color: {TEXT_3};")
+        head.addWidget(t)
+        head.addStretch(1)
+        head.addWidget(s)
+        v.addLayout(head)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        bar = Bar(4)
+        row.addWidget(bar, 1)
+        pct = QLabel("0%")
+        pct.setFont(font_mono(8))
+        pct.setStyleSheet(f"color: {ACCENT};")
+        pct.setFixedWidth(38)
+        pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(pct)
+        v.addLayout(row)
+
+        cap = QLabel("等待声音")
+        cap.setFont(font_ui(9))
+        cap.setStyleSheet(f"color: {TEXT_3};")
+        v.addWidget(cap)
+        return card, bar, pct, cap
+
+    def _session_card(self):
+        """「本次会话」卡（02 / 03 页共用）：返回 (卡片, 统计标签, 句数)。"""
+        card = Card()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 14, 18, 14)
+        v.setSpacing(9)
+        head = QHBoxLayout()
+        t = QLabel("本次会话")
+        t.setFont(font_ui(10, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        s = QLabel("SESSION")
+        s.setFont(font_mono(7, letter_spacing=1.0))
+        s.setStyleSheet(f"color: {TEXT_3};")
+        head.addWidget(t)
+        head.addStretch(1)
+        head.addWidget(s)
+        v.addLayout(head)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        label = QLabel("已翻译 0 句 · 00:00")
+        label.setFont(font_ui(9))
+        label.setStyleSheet(f"color: {TEXT_2};")
+        num = QLabel("00")
+        num.setFont(font_mono(11, bold=True))
+        num.setStyleSheet(f"color: {ACCENT};")
+        row.addWidget(label, 1)
+        row.addWidget(num)
+        v.addLayout(row)
+
+        cap = QLabel("停止后清零，重新开始计数")
+        cap.setFont(font_ui(9))
+        cap.setStyleSheet(f"color: {TEXT_3};")
+        v.addWidget(cap)
+        return card, label, num
+
+    def _card_level(self):
+        card = Card()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 14, 18, 14)
+        v.setSpacing(9)
+        head = QHBoxLayout()
+        t = QLabel("音频电平")
+        t.setFont(font_ui(10, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        s = QLabel("WASAPI · 16K")
+        s.setFont(font_mono(7, letter_spacing=1.0))
+        s.setStyleSheet(f"color: {TEXT_3};")
+        head.addWidget(t)
+        head.addStretch(1)
+        head.addWidget(s)
+        v.addLayout(head)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.level_bar = Bar(4)
+        row.addWidget(self.level_bar, 1)
+        self.level_pct = QLabel("0%")
+        self.level_pct.setFont(font_mono(8))
+        self.level_pct.setStyleSheet(f"color: {ACCENT};")
+        self.level_pct.setFixedWidth(38)
+        self.level_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.level_pct)
+        v.addLayout(row)
+
+        self.level_caption = QLabel("等待声音")
+        self.level_caption.setFont(font_ui(9))
+        self.level_caption.setStyleSheet(f"color: {TEXT_3};")
+        v.addWidget(self.level_caption)
+        return card
+
+    def _card_session(self):
+        card = Card()
+        v = QVBoxLayout(card)
+        v.setContentsMargins(18, 14, 18, 14)
+        v.setSpacing(9)
+        head = QHBoxLayout()
+        t = QLabel("本次会话")
+        t.setFont(font_ui(10, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        s = QLabel("SESSION")
+        s.setFont(font_mono(7, letter_spacing=1.0))
+        s.setStyleSheet(f"color: {TEXT_3};")
+        head.addWidget(t)
+        head.addStretch(1)
+        head.addWidget(s)
+        v.addLayout(head)
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.session_label = QLabel("已翻译 0 句 · 00:00")
+        self.session_label.setFont(font_ui(9))
+        self.session_label.setStyleSheet(f"color: {TEXT_2};")
+        self.session_num = QLabel("00")
+        self.session_num.setFont(font_mono(11, bold=True))
+        self.session_num.setStyleSheet(f"color: {ACCENT};")
+        row.addWidget(self.session_label, 1)
+        row.addWidget(self.session_num)
+        v.addLayout(row)
+
+        cap = QLabel("停止后清零，重新开始计数")
+        cap.setFont(font_ui(9))
+        cap.setStyleSheet(f"color: {TEXT_3};")
+        v.addWidget(cap)
+        return card
+
+    # ================= 页面 02：外语 → 中文 =================
+    def _page_to_zh(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(16)
+        v.addWidget(self._page_header(
+            "WORKBENCH / 02", "外语 → 中文",
+            "采集电脑里播放的语音，实时翻成中文字幕显示在悬浮窗下方；可单独启停。"))
+
+        hero = Card()
+        hv = QVBoxLayout(hero)
+        hv.setContentsMargins(20, 18, 20, 14)
+        hv.setSpacing(12)
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        t = QLabel("字幕翻译")
+        t.setFont(font_ui(13, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        d = QLabel("只翻电脑里播放的声音，中文字幕显示在悬浮窗下方；点右边按钮单独启停，不影响语音输入。")
+        d.setFont(font_ui(9))
+        d.setStyleSheet(f"color: {TEXT_2};")
+        d.setWordWrap(True)
+        left.addWidget(t)
+        left.addWidget(d)
+        top.addLayout(left, 1)
+        self.btn_sub_stop = Btn("停止", "standard", height=36, padx=16)
+        self.btn_sub_start = Btn("开始翻译", "accent", height=36, padx=20)
+        top.addWidget(self.btn_sub_stop)
+        top.addWidget(self.btn_sub_start)
+        hv.addLayout(top)
+        hv.addWidget(self._divider())
+
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        self.sub_dot = Dot(TEXT_3)
+        self.sub_label = QLabel("未开始")
+        self.sub_label.setFont(font_ui(9))
+        self.sub_label.setStyleSheet(f"color: {TEXT_2};")
+        self.sub_tag = QLabel("IDLE")
+        self.sub_tag.setFont(font_mono(8, letter_spacing=1.0))
+        self.sub_tag.setStyleSheet(f"color: {TEXT_3};")
+        self.sub_latency = QLabel("")
+        self.sub_latency.setFont(font_mono(8))
+        self.sub_latency.setStyleSheet(f"color: {TEXT_2};")
+        self.sub_latency.setToolTip("到 Gemini 服务器的网络往返延迟（WebSocket ping）")
+        self.sub_latency.setVisible(False)
+        bot.addWidget(self.sub_dot)
+        bot.addWidget(self.sub_label, 1)
+        bot.addWidget(self.sub_latency)
+        bot.addSpacing(4)
+        bot.addWidget(self.sub_tag)
+        hv.addLayout(bot)
+        v.addWidget(hero)
+
+        # ---- 配置卡（与 03 页同款：每行左侧说明 + 右侧可直接操作的控件）----
+        cfgcard = Card()
+        cv = QVBoxLayout(cfgcard)
+        cv.setContentsMargins(20, 8, 20, 8)
+        cv.setSpacing(0)
+
+        self.scene_seg2 = Segmented([label for _, label in SCENES], index=self._scene_index())
+        self.scene_seg2.setToolTip("切换翻译风格：游戏（报点术语）/ 直播（口语自然）/ 视频（完整易读）")
+        self._scene_segs.append(self.scene_seg2)
+        cv.addWidget(self._row("使用场景", "游戏（报点术语）/ 直播（口语自然）/ 视频（完整易读），各有一套提示词",
+                               [self.scene_seg2]))
+        cv.addWidget(self._divider())
+
+        self.device_combo2 = QComboBox()
+        self.device_combo2.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.device_combo2.setMinimumContentsLength(14)
+        self.device_combo2.setMinimumWidth(240)
+        self.device_combo2.installEventFilter(self)
+        self._device_combos.append(self.device_combo2)
+        self.btn_device_drop2 = Btn("", "drop", height=32, padx=8)
+        self.btn_device_drop2.setToolTip("展开音频设备列表")
+        self._wire_drop(self.device_combo2, self.btn_device_drop2, "device")
+        self.btn_refresh2 = Btn("刷新", "standard", height=32, padx=12)
+        cv.addWidget(self._row("音频来源", "点箭头展开列表，滚轮切换；★ 是系统默认输出",
+                               [self.device_combo2, self.btn_device_drop2, self.btn_refresh2]))
+        self.device_note2 = QLabel("")
+        self.device_note2.setFont(font_ui(9))
+        self.device_note2.setStyleSheet(f"color: {TEXT_3};")
+        self.device_note2.setWordWrap(True)
+        nv = QVBoxLayout()
+        nv.setContentsMargins(0, 4, 0, 10)
+        nv.addWidget(self.device_note2)
+        cv.addLayout(nv)
+        cv.addWidget(self._divider())
+
+        self.sub_info_out = QLabel("独立悬浮窗 · 中文字幕")
+        self.sub_info_out.setFont(font_ui(9))
+        self.sub_info_out.setStyleSheet(f"color: {TEXT};")
+        self.btn_sub_style = Btn("调整字幕样式", "standard", height=30, padx=12)
+        self.btn_sub_style.setToolTip("跳到「设置 → 字幕样式」，调整外翻中字幕的字号、行数、宽度等")
+        cv.addWidget(self._row("输出位置", "独立悬浮窗，位置可单独拖动；样式、假名注音在「设置」里调整",
+                               [self.sub_info_out, self.btn_sub_style]))
+        v.addWidget(cfgcard)
+
+        grid = QHBoxLayout()
+        grid.setSpacing(16)
+        lvl, self.sub_level_bar, self.sub_level_pct, self.sub_level_caption = self._level_card()
+        ses, self.sub_session_label, self.sub_session_num = self._session_card()
+        grid.addWidget(lvl, 1)
+        grid.addWidget(ses, 1)
+
+        v.addLayout(grid)
+        v.addStretch(1)
+        return page
+
+    # ================= 页面 03：中文 → 外语 =================
+    def _page_to_foreign(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(16)
+        v.addWidget(self._page_header(
+            "WORKBENCH / 03", "中文 → 外语",
+            "采集麦克风里你说的中文，实时翻成日语 / 英语 / 韩语显示在悬浮窗上方；可单独启停。"))
+
+        hero = Card()
+        hv = QVBoxLayout(hero)
+        hv.setContentsMargins(20, 18, 20, 14)
+        hv.setSpacing(12)
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        left = QVBoxLayout()
+        left.setSpacing(3)
+        t = QLabel("语音输入")
+        t.setFont(font_ui(13, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        d = QLabel("只采集麦克风，外语译文显示在悬浮窗上方；点右边按钮单独启停，不影响字幕翻译。")
+        d.setFont(font_ui(9))
+        d.setStyleSheet(f"color: {TEXT_2};")
+        d.setWordWrap(True)
+        left.addWidget(t)
+        left.addWidget(d)
+        top.addLayout(left, 1)
+        self.btn_voice_stop = Btn("停止", "standard", height=36, padx=16)
+        self.btn_voice_start = Btn("开始翻译", "accent", height=36, padx=20)
+        top.addWidget(self.btn_voice_stop)
+        top.addWidget(self.btn_voice_start)
+        hv.addLayout(top)
+        hv.addWidget(self._divider())
+
+        bot = QHBoxLayout()
+        bot.setSpacing(8)
+        self.v_dot = Dot(TEXT_3)
+        self.v_label = QLabel("未开始")
+        self.v_label.setFont(font_ui(9))
+        self.v_label.setStyleSheet(f"color: {TEXT_2};")
+        self.v_tag = QLabel("IDLE")
+        self.v_tag.setFont(font_mono(8, letter_spacing=1.0))
+        self.v_tag.setStyleSheet(f"color: {TEXT_3};")
+        self.v_latency = QLabel("")
+        self.v_latency.setFont(font_mono(8))
+        self.v_latency.setStyleSheet(f"color: {TEXT_2};")
+        self.v_latency.setToolTip("到 Gemini 服务器的网络往返延迟（WebSocket ping）")
+        self.v_latency.setVisible(False)
+        bot.addWidget(self.v_dot)
+        bot.addWidget(self.v_label, 1)
+        bot.addWidget(self.v_latency)
+        bot.addSpacing(4)
+        bot.addWidget(self.v_tag)
+        hv.addLayout(bot)
+        v.addWidget(hero)
+
+        cfgcard = Card()
+        cv = QVBoxLayout(cfgcard)
+        cv.setContentsMargins(20, 8, 20, 8)
+        cv.setSpacing(0)
+        self.voice_lang_seg2 = Segmented([label for _, label in VOICE_LANGS], index=self._voice_lang_index())
+        self.voice_lang_seg2.setToolTip("把你说的中文译成哪种语言显示在屏幕上（外语大字在上、中文小字在下）")
+        self._voice_lang_segs.append(self.voice_lang_seg2)
+        cv.addWidget(self._row("译成语言", "你说的中文要翻成哪种语言显示在悬浮窗上方", [self.voice_lang_seg2]))
+        cv.addWidget(self._divider())
+        self.voice_mic_combo2 = QComboBox()
+        self.voice_mic_combo2.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.voice_mic_combo2.setMinimumContentsLength(14)
+        self.voice_mic_combo2.setMinimumWidth(240)
+        self.voice_mic_combo2.installEventFilter(self)
+        self.btn_voice_mic_drop2 = Btn("", "drop", height=32, padx=8)
+        self.btn_voice_mic_drop2.setToolTip("展开麦克风列表")
+        self._wire_drop(self.voice_mic_combo2, self.btn_voice_mic_drop2, "voicemic")
+        self.btn_voice_mic_refresh2 = Btn("刷新", "standard", height=32, padx=12)
+        cv.addWidget(self._row("麦克风", "点箭头展开列表，滚轮切换；★ 是系统默认输入",
+                               [self.voice_mic_combo2, self.btn_voice_mic_drop2, self.btn_voice_mic_refresh2]))
+        self._voice_mic_combos.append(self.voice_mic_combo2)
+        self.voice_mic_note2 = QLabel("")
+        self.voice_mic_note2.setFont(font_ui(9))
+        self.voice_mic_note2.setStyleSheet(f"color: {TEXT_3};")
+        self.voice_mic_note2.setWordWrap(True)
+        self._voice_mic_notes.append(self.voice_mic_note2)
+        nv = QVBoxLayout()
+        nv.setContentsMargins(0, 4, 0, 10)
+        nv.addWidget(self.voice_mic_note2)
+        cv.addLayout(nv)
+        cv.addWidget(self._divider())
+        self.voice_info_out = QLabel("独立悬浮窗 · 外语文字")
+        self.voice_info_out.setFont(font_ui(9))
+        self.voice_info_out.setStyleSheet(f"color: {TEXT};")
+        self.btn_voice_style = Btn("调整字幕样式", "standard", height=30, padx=12)
+        self.btn_voice_style.setToolTip("跳到「设置 → 字幕样式」，调整中翻外字幕的字号、行数、宽度等")
+        cv.addWidget(self._row("输出位置", "独立悬浮窗，位置可单独拖动；样式、原文显示在「设置」里调整",
+                               [self.voice_info_out, self.btn_voice_style]))
+        v.addWidget(cfgcard)
+
+        grid = QHBoxLayout()
+        grid.setSpacing(16)
+        lvl, self.v_level_bar, self.v_level_pct, self.v_level_caption = self._level_card("MIC · 16K")
+        ses, self.v_session_label, self.v_session_num = self._session_card()
+        grid.addWidget(lvl, 1)
+        grid.addWidget(ses, 1)
+        v.addLayout(grid)
+        v.addStretch(1)
+        return page
+
+    # ================= 页面 04：字幕记录（最近 7 天，可改） =================
+    def _page_history(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(16)
+        v.addWidget(self._page_header(
+            "HISTORY / 04", "字幕记录",
+            "自动保存最近 7 天的字幕：外翻中（中文字幕）与中翻外（你说的外语文字）分开查看，保留天数可改，可导出。"))
+
+        ctrl = Card()
+        cc = QVBoxLayout(ctrl)
+        cc.setContentsMargins(20, 10, 20, 10)
+        cc.setSpacing(8)
+
+        # 第一行：方向切换 + 计数
+        r1 = QHBoxLayout()
+        r1.setSpacing(10)
+        self.hist_dir_seg = Segmented(["外翻中", "中翻外"], index=self._hist_dir_index())
+        self.hist_dir_seg.setToolTip("外翻中 = 对方语音翻成中文字幕的记录；中翻外 = 你说的中文翻成外语的记录")
+        r1.addWidget(self.hist_dir_seg)
+        self.hist_msg = QLabel("")
+        self.hist_msg.setFont(font_ui(9))
+        self.hist_msg.setStyleSheet(f"color: {TEXT_3};")
+        r1.addSpacing(4)
+        r1.addWidget(self.hist_msg)
+        r1.addStretch(1)
+        self.hist_count = QLabel("共 0 条")
+        self.hist_count.setFont(font_mono(8))
+        self.hist_count.setStyleSheet(f"color: {TEXT_3};")
+        r1.addWidget(self.hist_count)
+        cc.addLayout(r1)
+
+        # 第二行：保留天数（下拉 + 确定）+ 导出 / 刷新 / 清空
+        r2 = QHBoxLayout()
+        r2.setSpacing(8)
+        lab = QLabel("保留天数")
+        lab.setFont(font_ui(10))
+        lab.setStyleSheet(f"color: {TEXT};")
+        self.hist_days_combo = QComboBox()
+        self.hist_days_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.hist_days_combo.setMinimumContentsLength(3)
+        self.hist_days_combo.setFixedWidth(92)
+        for d in HISTORY_DAYS_OPTIONS:
+            self.hist_days_combo.addItem(f"{d} 天", d)
+        self.hist_days_combo.setCurrentIndex(self._history_days_index())
+        self.hist_days_combo.installEventFilter(self)
+        self.hist_days_combo.setToolTip("选择保留天数后点「确定」才生效；更早的记录会被清理")
+        self.btn_hist_days_drop = Btn("", "drop", height=30, padx=8)
+        self.btn_hist_days_drop.setToolTip("展开保留天数列表")
+        self._wire_drop(self.hist_days_combo, self.btn_hist_days_drop, "histdays")
+        self.btn_hist_days_apply = Btn("确定", "standard", height=30, padx=14)
+        self.btn_hist_days_apply.setToolTip("按所选天数清理旧记录并保存")
+        r2.addWidget(lab)
+        r2.addWidget(self.hist_days_combo)
+        r2.addWidget(self.btn_hist_days_drop)
+        r2.addWidget(self.btn_hist_days_apply)
+        r2.addStretch(1)
+        self.btn_hist_export = Btn("导出", "standard", height=30, padx=12)
+        self.btn_hist_export.setToolTip("把当前方向的记录导出为 CSV（Excel 可打开）或 TXT 文本")
+        self.btn_hist_refresh = Btn("刷新", "standard", height=30, padx=12)
+        self.btn_hist_refresh.setToolTip("重新按保留天数清理并刷新列表")
+        self.btn_hist_clear = Btn("清空记录", "subtle", height=30, padx=12)
+        self.btn_hist_clear.setToolTip("清空当前方向的全部记录")
+        r2.addWidget(self.btn_hist_export)
+        r2.addWidget(self.btn_hist_refresh)
+        r2.addWidget(self.btn_hist_clear)
+        cc.addLayout(r2)
+        v.addWidget(ctrl)
+
+        listcard = Card()
+        lv = QVBoxLayout(listcard)
+        lv.setContentsMargins(10, 8, 10, 8)
+        lv.setSpacing(0)
+        self.hist_scroll = SmoothScrollArea()
+        self.hist_scroll.setWidgetResizable(True)
+        self.hist_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.hist_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.hist_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.hist_scroll.viewport().setStyleSheet("background: transparent;")
+        self.hist_body = QWidget()
+        self.hist_body.setObjectName("histBody")
+        self.hist_body.setStyleSheet("QWidget#histBody { background: transparent; }")
+        self.hist_body_v = QVBoxLayout(self.hist_body)
+        self.hist_body_v.setContentsMargins(10, 2, 10, 6)
+        self.hist_body_v.setSpacing(0)
+        self.hist_scroll.setWidget(self.hist_body)
+        lv.addWidget(self.hist_scroll)
+        v.addWidget(listcard, 1)
+        return page
+
+    # ---------- 字幕记录：读写 / 清理 / 展示 ----------
+    def _history_days(self):
+        try:
+            return max(1, min(90, int(self.cfg.get("history_days", 7))))
+        except (TypeError, ValueError):
+            return 7
+
+    def _history_days_index(self):
+        days = self._history_days()
+        best = 0
+        for i, d in enumerate(HISTORY_DAYS_OPTIONS):
+            if abs(d - days) < abs(HISTORY_DAYS_OPTIONS[best] - days):
+                best = i
+        return best
+
+    def _history_load(self):
+        """启动时读入 history.jsonl，并顺手清掉超过保留天数的旧记录。"""
+        self._history = []
+        if os.path.exists(HISTORY_PATH):
+            try:
+                with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except Exception:  # noqa: BLE001  跳过坏行
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        dst = str(rec.get("dst", "")).strip()
+                        try:
+                            ts = float(rec.get("ts", 0))
+                        except (TypeError, ValueError):
+                            continue
+                        if not dst or ts <= 0:
+                            continue
+                        self._history.append({
+                            "ts": ts,
+                            "dir": "voice" if rec.get("dir") == "voice" else "sub",
+                            "dst": dst,
+                            "src": str(rec.get("src", "")).strip(),
+                        })
+            except Exception as e:  # noqa: BLE001
+                log.warning("history load failed: %s", e)
+        self._history.sort(key=lambda r: r["ts"])
+        self._history_prune(save=False)
+
+    def _history_prune(self, save=True):
+        days = self._history_days()
+        cutoff = time.time() - days * 86400
+        before = len(self._history)
+        self._history = [r for r in self._history if r["ts"] >= cutoff]
+        if save and len(self._history) != before:
+            self._history_save()
+
+    def _history_save(self):
+        try:
+            tmp = HISTORY_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                for r in self._history:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            os.replace(tmp, HISTORY_PATH)
+        except Exception as e:  # noqa: BLE001
+            log.warning("history save failed: %s", e)
+
+    def _record_history(self, direction, dst, src):
+        """收尾一句译文时记一条（同时追加到 history.jsonl）。"""
+        dst = (dst or "").strip()
+        if not dst:
+            return
+        rec = {"ts": time.time(), "dir": "voice" if direction == "voice" else "sub",
+               "dst": dst, "src": (src or "").strip()}
+        self._history.append(rec)
+        try:
+            with open(HISTORY_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception as e:  # noqa: BLE001
+            log.warning("history append failed: %s", e)
+        if len(self._history) % 100 == 0:
+            self._history_prune(save=True)
+        self._history_dirty = True
+        if self.stack.currentIndex() == PAGE_HISTORY and not self._hist_refresh_timer.isActive():
+            self._hist_refresh_timer.start()
+
+    def _on_sub_line_final(self, text):
+        self._record_history("sub", self._apply_glossary(text, self._glossary()), self.buf.src_tail())
+
+    def _on_voice_line_final(self, text):
+        self._record_history("voice", text, self.voice_buf.src_tail())
+
+    @staticmethod
+    def _hist_dir_of(rec):
+        return "voice" if rec.get("dir") == "voice" else "sub"
+
+    @staticmethod
+    def _hist_label(direction):
+        return "中翻外" if direction == "voice" else "外翻中"
+
+    def _hist_dir_index(self):
+        return 1 if getattr(self, "_hist_dir", "sub") == "voice" else 0
+
+    def _on_history_dir_changed(self, index):
+        self.hist_dir_seg.setCurrentIndex(index)
+        direction = "voice" if index == 1 else "sub"
+        if direction == self._hist_dir:
+            return
+        self._hist_dir = direction
+        if hasattr(self, "hist_msg"):
+            self.hist_msg.setText("")
+        self._refresh_history_view()
+
+    def _hist_notify(self, msg, tip=None):
+        """04 页操作反馈：只写在本页的小字上，不去覆盖 02 页/首页的运行状态。"""
+        log.info("history: %s%s", msg, f" ({tip})" if tip else "")
+        if hasattr(self, "hist_msg"):
+            self.hist_msg.setText(msg)
+            self.hist_msg.setToolTip(tip or msg)
+
+    def _sync_hist_days_combo(self):
+        if hasattr(self, "hist_days_combo"):
+            self.hist_days_combo.blockSignals(True)
+            self.hist_days_combo.setCurrentIndex(self._history_days_index())
+            self.hist_days_combo.blockSignals(False)
+
+    def _apply_history_days(self):
+        """点「确定」后把下拉框选中的保留天数落盘，并按新天数清理。"""
+        if not hasattr(self, "hist_days_combo"):
+            return
+        idx = self.hist_days_combo.currentIndex()
+        if idx < 0 or idx >= len(HISTORY_DAYS_OPTIONS):
+            return
+        days = HISTORY_DAYS_OPTIONS[idx]
+        if days == self._history_days():
+            self._sync_hist_days_combo()
+            self._refresh_history_view()
+            self._hist_notify(f"保留天数仍为 {days} 天")
+            return
+        self.cfg["history_days"] = days
+        save_config(self.cfg)
+        log.info("history_days -> %d", days)
+        self._history_prune()
+        self._refresh_history_view()
+        self._hist_notify(f"保留天数已改为 {days} 天", tip=f"保留最近 {days} 天，更早的记录已清理")
+
+    def _on_history_clear(self):
+        direction = self._hist_dir
+        label = self._hist_label(direction)
+        targets = [r for r in self._history if self._hist_dir_of(r) == direction]
+        if not targets:
+            self._hist_notify(f"没有可清空的{label}记录")
+            self._refresh_history_view()
+            return
+        ret = QMessageBox.question(
+            self, f"清空{label}记录",
+            f"确定清空「{label}」的全部 {len(targets)} 条字幕记录？此操作不可恢复。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+        self._history = [r for r in self._history if self._hist_dir_of(r) != direction]
+        self._history_save()
+        self._history_dirty = True
+        self._refresh_history_view()
+        self._hist_notify(f"{label}记录已清空")
+
+    def _on_history_export(self):
+        """把当前方向（外翻中 / 中翻外）的记录导出成 CSV 或 TXT。"""
+        direction = self._hist_dir
+        label = self._hist_label(direction)
+        recs = [r for r in self._history if self._hist_dir_of(r) == direction]
+        if not recs:
+            self._hist_notify(f"没有可导出的{label}记录")
+            return
+        default_name = f"KOEVRA_{label}_字幕记录_{datetime.now().strftime('%Y%m%d_%H%M')}.csv"
+        start_dir = os.path.join(os.path.expanduser("~"), "Desktop")
+        if not os.path.isdir(start_dir):
+            start_dir = os.path.expanduser("~")
+        path, selected = QFileDialog.getSaveFileName(
+            self, f"导出{label}字幕记录", os.path.join(start_dir, default_name),
+            "CSV 表格 (*.csv);;文本文件 (*.txt)")
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if not ext:
+            ext = ".txt" if "txt" in (selected or "").lower() else ".csv"
+            path += ext
+        try:
+            if ext == ".txt":
+                self._write_history_txt(path, recs, label)
+            else:
+                self._write_history_csv(path, recs)
+        except Exception as e:  # noqa: BLE001
+            log.warning("history export failed: %s", e)
+            QMessageBox.warning(self, "导出失败", f"导出字幕记录失败：\n{e}")
+            return
+        log.info("history exported: %s (%d)", path, len(recs))
+        self._hist_notify(f"已导出 {len(recs)} 条{label}记录", tip=f"已保存到：{path}")
+
+    def _write_history_csv(self, path, recs):
+        # utf-8-sig：带 BOM，Excel 直接打开中文不乱码
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["时间", "方向", "译文", "原文"])
+            for r in recs:
+                w.writerow([
+                    datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
+                    "中→外" if self._hist_dir_of(r) == "voice" else "外→中",
+                    r.get("dst", ""),
+                    r.get("src", ""),
+                ])
+
+    def _write_history_txt(self, path, recs, label):
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(f"KOEVRA 字幕记录 · {label} · 共 {len(recs)} 条\n")
+            f.write(f"导出时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
+            for r in recs:
+                ts = datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S")
+                f.write(f"[{ts}] {r.get('dst', '')}\n")
+                src = (r.get("src") or "").strip()
+                if src:
+                    f.write(f"        {src}\n")
+                f.write("\n")
+
+    @staticmethod
+    def _history_day_label(d, today, yesterday):
+        wd = "一二三四五六日"[d.weekday()]
+        if d == today:
+            return f"今天 · {d.month}月{d.day}日 周{wd}"
+        if d == yesterday:
+            return f"昨天 · {d.month}月{d.day}日 周{wd}"
+        return f"{d.month}月{d.day}日 周{wd}"
+
+    def _history_row(self, rec):
+        row = QWidget()
+        row.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 7, 0, 7)
+        h.setSpacing(12)
+        ts = datetime.fromtimestamp(rec["ts"])
+        tm = QLabel(ts.strftime("%H:%M:%S"))
+        tm.setFont(font_mono(8))
+        tm.setStyleSheet(f"color: {TEXT_3};")
+        tm.setFixedWidth(56)
+        h.addWidget(tm, 0, Qt.AlignmentFlag.AlignTop)
+        is_voice = rec.get("dir") == "voice"
+        tag = QLabel("中→外" if is_voice else "外→中")
+        tag.setFont(font_ui(8, bold=True))
+        tag.setStyleSheet(f"color: {OK if is_voice else ACCENT};")
+        tag.setFixedWidth(40)
+        h.addWidget(tag, 0, Qt.AlignmentFlag.AlignTop)
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        dst = QLabel(rec.get("dst", ""))
+        dst.setFont(font_ui(10))
+        dst.setStyleSheet(f"color: {TEXT};")
+        dst.setWordWrap(True)
+        dst.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        col.addWidget(dst)
+        src = (rec.get("src") or "").strip()
+        if src:
+            sl = QLabel(src)
+            sl.setFont(font_ui(9))
+            sl.setStyleSheet(f"color: {TEXT_3};")
+            sl.setWordWrap(True)
+            col.addWidget(sl)
+        h.addLayout(col, 1)
+        return row
+
+    def _refresh_history_if_visible(self):
+        if self.stack.currentIndex() == PAGE_HISTORY and self._history_dirty:
+            # 实时追加时保持当前滚动位置，免得正在翻旧记录时被拉回顶部
+            self._refresh_history_view(keep_scroll=True)
+
+    def _refresh_history_view(self, keep_scroll=False):
+        if not hasattr(self, "hist_body_v"):
+            return
+        sb = self.hist_scroll.verticalScrollBar()
+        old_scroll = sb.value()
+        self._history_prune(save=True)
+        self._history_dirty = False
+        direction = self._hist_dir
+        label = self._hist_label(direction)
+        recs = [r for r in self._history if self._hist_dir_of(r) == direction]
+        total = len(recs)
+        self.hist_count.setText(f"{label} · 共 {total} 条 · 保留 {self._history_days()} 天")
+        lay = self.hist_body_v
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)   # 立即摘掉，避免 findChildren 还能拿到待销毁的旧条目
+                w.deleteLater()
+        if not total:
+            empty = QLabel(f"还没有「{label}」记录：点「开始翻译」后，收尾的字幕会自动记到这里。")
+            empty.setFont(font_ui(9))
+            empty.setStyleSheet(f"color: {TEXT_3};")
+            empty.setContentsMargins(0, 18, 0, 8)
+            lay.addWidget(empty)
+            lay.addStretch(1)
+            sb.setValue(0)
+            return
+        today = datetime.now().date()
+        yesterday = today - timedelta(days=1)
+        shown = 0
+        last_date = None
+        for rec in reversed(recs):
+            if shown >= HISTORY_DISPLAY_LIMIT:
+                break
+            d = datetime.fromtimestamp(rec["ts"]).date()
+            if d != last_date:
+                if last_date is not None:
+                    lay.addSpacing(6)
+                head = QLabel(self._history_day_label(d, today, yesterday))
+                head.setFont(font_ui(9, bold=True))
+                head.setStyleSheet(f"color: {TEXT_2};")
+                head.setContentsMargins(0, 10, 0, 4)
+                lay.addWidget(head)
+                lay.addWidget(self._divider())
+                last_date = d
+            lay.addWidget(self._history_row(rec))
+            shown += 1
+        if total > shown:
+            more = QLabel(f"仅显示最近 {shown} 条（{label}共 {total} 条）；更早的仍在 history.jsonl 里，可缩短保留天数自动清理。")
+            more.setFont(font_ui(9))
+            more.setStyleSheet(f"color: {TEXT_3};")
+            more.setWordWrap(True)
+            more.setContentsMargins(0, 12, 0, 4)
+            lay.addWidget(more)
+        lay.addStretch(1)
+        if keep_scroll:
+            QTimer.singleShot(0, lambda v=old_scroll: self._restore_hist_scroll(v))
+        else:
+            sb.setValue(0)
+
+    def _restore_hist_scroll(self, value):
+        try:
+            sb = self.hist_scroll.verticalScrollBar()
+            sb.setValue(min(value, sb.maximum()))
+        except RuntimeError:
+            pass
+
+    # ================= 页面 05：设置（密钥 / 样式 / 术语提示词 / 帮助） =================
+    def _slider_row(self, title, hint, minimum, maximum, value, fmt, on_change):
+        s = QSlider(Qt.Orientation.Horizontal)
+        s.setRange(minimum, maximum)
+        s.setValue(int(value))
+        s.setFixedWidth(220)
+        val = QLabel(fmt(int(value)))
+        val.setFont(font_mono(9))
+        val.setStyleSheet(f"color: {ACCENT};")
+        val.setFixedWidth(46)
+        val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        s.valueChanged.connect(lambda x, l=val, f=fmt, cb=on_change: (l.setText(f(int(x))), cb(int(x))))
+        return s, self._row(title, hint, [s, val]), val
+
+    def _style_card(self):
+        card = Card()
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(20, 8, 20, 8)
+        cv.setSpacing(0)
+
+        self.style_seg = Segmented([label for _, label in STYLE_TARGETS], index=self._style_target_index())
+        self.style_seg.setToolTip("选择要调整哪一路字幕的样式：外翻中 = 悬浮窗下半部分的中文字幕；中翻外 = 悬浮窗上半部分的外语文字")
+        cv.addWidget(self._row("调整方向", "两路字幕的样式分开保存，切换后下面各项只作用于所选方向",
+                               [self.style_seg]))
+        cv.addWidget(self._divider())
+
+        st = self._style("sub")
+        self.sl_font, row, self.lab_font = self._slider_row("字号", "主体字号（像素），原文小字和假名按比例自动缩放", 14, 34,
+                                                            st["font_size"], lambda x: f"{x}px", self._on_font)
+        cv.addWidget(row)
+        cv.addWidget(self._divider())
+        self.sl_lines, row, self.lab_lines = self._slider_row("显示行数", "悬浮窗最多保留几句译文", 1, 5,
+                                                              st["max_lines"], lambda x: f"{x} 行", self._on_lines)
+        cv.addWidget(row)
+        cv.addWidget(self._divider())
+        self.sl_alpha, row, self.lab_alpha = self._slider_row("背景不透明度", "数值越小越透明，越不挡画面", 10, 90,
+                                                              st["bg_opacity"], lambda x: f"{x}%", self._on_alpha)
+        cv.addWidget(row)
+        cv.addWidget(self._divider())
+        self.sl_width, row, self.lab_width = self._slider_row("字幕宽度", "悬浮窗宽度（像素）；两路同时显示时取更宽的一档", 480, 1200,
+                                                              st["overlay_width"], lambda x: f"{x}px", self._on_width)
+        cv.addWidget(row)
+        cv.addWidget(self._divider())
+
+        self.chk_src = Check("在译文下方显示")
+        self.chk_furigana = Check("汉字上方标假名")
+        cv.addWidget(self._row("显示原文", "显示原文小字方便对照；假名注音对外翻中的日语原文、以及中翻外译成日语时的译文汉字生效",
+                               [self.chk_src, self.chk_furigana]))
+        cv.addWidget(self._divider())
+
+        self.btn_move = Btn("移动字幕", "standard", height=30, padx=12)
+        self.btn_move.setCheckable(True)
+        self.btn_preview = Btn("预览", "standard", height=30, padx=12)
+        self.btn_clear = Btn("清空", "subtle", height=30, padx=10)
+        cv.addWidget(self._row("位置与预览", "两路字幕各是一个独立悬浮窗、可分别拖动；点亮「移动字幕」后拖动当前方向（外翻中 / 中翻外）的悬浮窗，拖好再点一次锁定；「预览」按所选方向显示示例",
+                               [self.btn_move, self.btn_preview, self.btn_clear]))
+        return card
+
+    def _section(self, title, mono, card):
+        """设置页板块：大标题（左侧蓝色竖条 + 等宽小字注释）+ 下方卡片。"""
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(9)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(9)
+        bar = QFrame()
+        bar.setFixedSize(3, 16)
+        bar.setStyleSheet(f"background: {ACCENT}; border: none; border-radius: 1.5px;")
+        t = QLabel(title)
+        t.setFont(font_ui(13, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        s = QLabel(mono)
+        s.setFont(font_mono(7, letter_spacing=1.2))
+        s.setStyleSheet(f"color: {TEXT_3};")
+        head.addWidget(bar)
+        head.addWidget(t)
+        head.addSpacing(2)
+        head.addWidget(s, 0, Qt.AlignmentFlag.AlignBottom)
+        head.addStretch(1)
+        v.addLayout(head)
+        v.addWidget(card)
+        return w
+
+    def _glossary_card(self):
+        card = Card()
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(18, 14, 18, 16)
+        cv.setSpacing(8)
+        hint = QLabel("每行一条：原文=译文，例如 A网站=A点")
+        hint.setFont(font_ui(9))
+        hint.setStyleSheet(f"color: {TEXT_2};")
+        cv.addWidget(hint)
+        self.gloss_edit = QPlainTextEdit()
+        self.gloss_edit.setFixedHeight(88)
+        self.gloss_edit.setPlaceholderText("A网站=A点\nB网站=B点")
+        cv.addWidget(self.gloss_edit)
+        return card
+
+    def _prompt_card(self):
+        card = Card()
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(18, 14, 18, 16)
+        cv.setSpacing(8)
+        hint = QLabel("按场景分别保存：游戏 / 直播 / 视频各一套，在主页「使用场景」切换。改动在下一次开始时生效。")
+        hint.setFont(font_ui(9))
+        hint.setStyleSheet(f"color: {TEXT_2};")
+        hint.setWordWrap(True)
+        cv.addWidget(hint)
+        self.prompt_edit = QPlainTextEdit()
+        self.prompt_edit.setFixedHeight(140)
+        cv.addWidget(self.prompt_edit)
+        return card
+
+    def _help_block(self, title, body):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(5)
+        t = QLabel(title)
+        t.setFont(font_ui(10, bold=True))
+        t.setStyleSheet(f"color: {TEXT};")
+        b = QLabel(body)
+        b.setFont(font_ui(9))
+        b.setWordWrap(True)
+        b.setTextFormat(Qt.TextFormat.RichText)
+        b.setStyleSheet(f"color: {TEXT_2};")
+        v.addWidget(t)
+        v.addWidget(b)
+        return w
+
+    def _help_card(self):
+        card = Card()
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(20, 16, 20, 16)
+        cv.setSpacing(0)
+        cv.addWidget(self._help_block(
+            "快速开始",
+            "1. 在「实时翻译」页选好使用场景（游戏/直播/视频），确认音频来源和麦克风<br>"
+            "2. 在「设置」页粘贴 Gemini API Key，点「保存」<br>"
+            "3. 点「开始翻译」（或到 02 / 03 页单独启停对应方向），有人开口屏幕底部就出中文字幕"))
+        cv.addSpacing(10)
+        cv.addWidget(self._divider())
+        cv.addSpacing(10)
+        cv.addWidget(self._help_block(
+            "只翻人声、不翻枪声（推荐）",
+            "装 VB-CABLE 后：游戏内 设置 → 音频 → 语音聊天 → 输出设备 选 <b>CABLE Input</b>；"
+            "本软件音频来源选 <b>[电脑声音] CABLE Input</b>。<br>"
+            "改成 CABLE Input 后自己耳机里会听不到语音了：Windows 声音设置 → 录制 → "
+            "CABLE Output → 属性 → 侦听 → 勾选「侦听此设备」并选你的耳机即可。"))
+        cv.addSpacing(10)
+        cv.addWidget(self._divider())
+        cv.addSpacing(10)
+        cv.addWidget(self._help_block(
+            "常见问题",
+            "反复「重连中…」：检查到 generativelanguage.googleapis.com 的网络<br>"
+            "字幕不出现：看「音频电平」条是否随声音跳动，确认音频来源选对<br>"
+            "字幕跑出屏幕：删掉 config.json 里的 overlay_x、overlay_y（中翻外为 voice_overlay_x、voice_overlay_y）后重启<br>"
+            "会话到期：程序会自动续接，无需操作"))
+        cv.addSpacing(10)
+        cv.addWidget(self._divider())
+        cv.addSpacing(10)
+        cv.addWidget(self._help_block(
+            "费用与隐私",
+            "免费层 gemini-4-live-translate 约 20,000 TPM、未设每日次数，单路实时流用不满，可长期用。<br>"
+            "免费层的音频会被 Google 用于改进产品且可能被人工审阅；介意隐私或商用请切付费层。"))
+        return card
+
+    def _page_settings(self):
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(12)
+        v.addWidget(self._page_header(
+            "SETTINGS / 05", "设置",
+            "API 密钥、字幕样式、术语与提示词、使用帮助都集中在这里。"))
+
+        scroll = SmoothScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setStyleSheet("background: transparent;")
+
+        body = QWidget()
+        body.setObjectName("scrollBody")
+        body.setStyleSheet("QWidget#scrollBody { background: transparent; }")
+        bv = QVBoxLayout(body)
+        bv.setContentsMargins(0, 0, 8, 12)
+        bv.setSpacing(20)
+
+        bv.addWidget(self._section("API 密钥", "GEMINI · AI STUDIO", self._card_key()))
+        self._sec_style = self._section("字幕样式", "SUBTITLE STYLE", self._style_card())
+        bv.addWidget(self._sec_style)
+        bv.addWidget(self._section("术语替换", "GLOSSARY", self._glossary_card()))
+        bv.addWidget(self._section("翻译提示词", "SYSTEM INSTRUCTION", self._prompt_card()))
+
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.btn_save = Btn("保存设置", "accent", height=34, padx=18)
+        row.addWidget(self.btn_save)
+        row.addStretch(1)
+        note = QLabel("所有改动自动写入 config.json")
+        note.setFont(font_mono(7, letter_spacing=0.5))
+        note.setStyleSheet(f"color: {TEXT_3};")
+        row.addWidget(note)
+        bv.addLayout(row)
+
+        bv.addWidget(self._section("使用帮助", "GUIDE", self._help_card()))
+        bv.addStretch(1)
+
+        scroll.setWidget(body)
+        self._settings_scroll = scroll
+        v.addWidget(scroll, 1)
+        return page
+
+    # ================= 载入配置到界面 =================
+    def _load_to_ui(self):
+        self._reload_keys()
+        self.gloss_edit.setPlainText(self.cfg.get("glossary", ""))
+        self.prompt_edit.setPlainText(self.cfg.get("system_prompt", ""))
+        self._sync_style_seg()
+        self._load_style_controls()
+        for seg in self._scene_segs:
+            seg.setCurrentIndex(self._scene_index())
+        self._sync_voice_lang()
+        self._reload_devices()
+        self._refresh_history_view()
+
+    def _on_nav(self, index):
+        self.stack.slide_to(index)   # 新页从下方 88px 上滑归位（300ms）
+        for i, item in enumerate(self.nav_items):
+            item.set_active(i == index)
+        if index == PAGE_HISTORY:
+            # 离开再回来时，未点「确定」的下拉选择作废，显示回已生效的天数
+            self._sync_hist_days_combo()
+            if self._history_dirty:
+                self._refresh_history_view()
+
+    # ---------- API Key 列表 ----------
+    @staticmethod
+    def _mask_key(k):
+        k = (k or "").strip()
+        if len(k) <= 8:
+            return "…"
+        return k[:7] + "…" + k[-4:]
+
+    def _key_label(self, name, key):
+        return f"{name} · {self._mask_key(key)}"
+
+    def _reload_keys(self, select_index=None):
+        self.key_combo.blockSignals(True)
+        self.key_combo.clear()
+        keys = self.cfg.get("api_keys", [])
+        for item in keys:
+            self.key_combo.addItem(self._key_label(item.get("name", "Key"), item["key"]), item["key"])
+        idx = self.cfg.get("key_index", 0) if select_index is None else select_index
+        if keys and 0 <= idx < len(keys):
+            self.key_combo.setCurrentIndex(idx)
+        else:
+            self.key_combo.setCurrentIndex(-1)
+            self.key_combo.setEditText("")
+            # 环境变量 GEMINI_API_KEY 提供的 key：先放在输入框里，点保存才入库
+            if not keys and self.cfg.get("api_key"):
+                self.key_combo.setEditText(self.cfg["api_key"])
+        self.key_combo.blockSignals(False)
+        self._apply_key_echo()
+
+    def _apply_key_echo(self):
+        le = self.key_combo.lineEdit()
+        if le is None:
+            return
+        if self.show_key.isChecked():
+            le.setEchoMode(QLineEdit.EchoMode.Normal)
+            return
+        text = self.key_combo.currentText().strip()
+        known = any(self.key_combo.itemText(i) == text for i in range(self.key_combo.count()))
+        le.setEchoMode(QLineEdit.EchoMode.Normal if known else QLineEdit.EchoMode.Password)
+
+    def _current_key(self):
+        text = self.key_combo.currentText().strip()
+        for i in range(self.key_combo.count()):
+            if self.key_combo.itemText(i) == text:
+                return (self.key_combo.itemData(i) or "").strip()
+        return text
+
+    def _add_or_select_key(self, text):
+        """把 text 存成一条（已存在则选中），返回名称。"""
+        text = (text or "").strip()
+        keys = self.cfg.setdefault("api_keys", [])
+        for i, item in enumerate(keys):
+            if item["key"] == text or self._key_label(item.get("name", "Key"), item["key"]) == text:
+                self.cfg["key_index"] = i
+                self.cfg["api_key"] = item["key"]
+                save_config(self.cfg)
+                self._reload_keys(i)
+                return item.get("name", "Key")
+        names = {k.get("name", "") for k in keys}
+        if not keys:
+            name = "AI Studio"
+        else:
+            n = len(keys) + 1
+            while f"Key {n}" in names:
+                n += 1
+            name = f"Key {n}"
+        keys.append({"name": name, "key": text})
+        self.cfg["key_index"] = len(keys) - 1
+        self.cfg["api_key"] = text
+        save_config(self.cfg)
+        self._reload_keys(len(keys) - 1)
+        return name
+
+    def _save_key(self):
+        text = self.key_combo.currentText().strip()
+        if not text:
+            QMessageBox.warning(self, "没有内容", "请先在输入框里粘贴 Gemini API Key。")
+            return
+        existed = any(k["key"] == self._current_key() for k in self.cfg.get("api_keys", []))
+        name = self._add_or_select_key(text)
+        self._notify_idle(f"已选择「{name}」" if existed else f"已保存「{name}」")
+
+    def _wire_drop(self, combo, btn, kind):
+        """把下拉按钮和列表绑定：列表收起时箭头自动复位。"""
+        self._popup_map[combo.view()] = (combo, btn, kind)
+
+    def _toggle_popup(self, combo, btn, kind):
+        if combo.count() == 0:
+            if kind == "key":
+                msg = "还没有保存的 Key：粘贴后点「保存」"
+            elif kind == "voicemic":
+                msg = "没有找到可用的麦克风"
+            elif kind == "histdays":
+                msg = "没有可选的保留天数"
+            else:
+                msg = "没有找到可用的音频设备"
+            self._notify_idle(msg)
+            return
+        if combo.view().isVisible():
+            combo.hidePopup()
+            btn.set_open(False)
+            self._popup_seen[kind] = 0.0
+            return
+        # 列表刚被这一次点击关掉时不要再弹开（否则第二次按按钮会「关不掉」）
+        if time.time() - self._popup_seen.get(kind, 0.0) < 0.45:
+            return
+        combo.showPopup()
+        visible = combo.view().isVisible()
+        btn.set_open(visible)
+        if visible:
+            self._popup_seen[kind] = time.time()
+
+    def _sync_popup_state(self):
+        now = time.time()
+        for view, (combo, btn, kind) in self._popup_map.items():
+            vis = view.isVisible()
+            if vis:
+                self._popup_seen[kind] = now
+            if btn._open != vis:
+                btn.set_open(vis)
+
+    def _toggle_key_popup(self):
+        self._toggle_popup(self.key_combo, self.btn_key_drop, "key")
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        et = event.type()
+        combos = {getattr(self, "device_combo", None): "device",
+                  getattr(self, "device_combo2", None): "device",
+                  getattr(self, "voice_mic_combo", None): "voicemic",
+                  getattr(self, "voice_mic_combo2", None): "voicemic",
+                  getattr(self, "hist_days_combo", None): "histdays"}
+        kind = combos.get(obj)
+        if kind is not None:
+            if et in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                      QEvent.Type.MouseButtonDblClick):
+                # 这些下拉框本身不响应鼠标点击（只能点右侧箭头或滚轮切换）
+                return True
+            if et == QEvent.Type.Wheel and not obj.view().isVisible():
+                dy = event.angleDelta().y()
+                if dy != 0:
+                    self._wheel_combo(obj, kind, -1 if dy > 0 else 1)
+                return True
+        return super().eventFilter(obj, event)
+
+    def _on_key_activated(self, index):
+        keys = self.cfg.get("api_keys", [])
+        if index < 0 or index >= len(keys):
+            return
+        if self.key_combo.currentIndex() != index:
+            self.key_combo.setCurrentIndex(index)
+        self.cfg["key_index"] = index
+        self.cfg["api_key"] = keys[index]["key"]
+        save_config(self.cfg)
+        self._apply_key_echo()
+        self._notify_idle(f"已切换到「{keys[index].get('name', 'Key')}」")
+
+    # ---------- 音频设备列表 ----------
+    def _reload_devices(self, announce=False):
+        if not self.running:
+            reset_shared_pyaudio()   # 没在跑时重建 PortAudio 实例，重新枚举（热插拔）设备
+        cur = (self._device_combos[0].currentData() if self._device_combos else "") or ""
+        saved = self.cfg.get("device_key", "")
+        devices = list_devices()
+        keys = [d["key"] for d in devices]
+        sel = 0
+        for pref in (cur, saved):
+            if pref and pref in keys:
+                sel = keys.index(pref)
+                break
+        for combo in self._device_combos:
+            combo.blockSignals(True)
+            combo.clear()
+            for d in devices:
+                combo.addItem(d["label"], d["key"])
+            if devices:
+                combo.setCurrentIndex(sel)
+            combo.blockSignals(False)
+        self._update_device_note()
+        self._reload_voice_mics()
+        if announce:
+            self._notify_idle(f"已刷新音频设备 · 共 {len(devices)} 个 / 麦克风 {self.voice_mic_combo.count()} 个")
+
+    def _toggle_device_popup(self):
+        self._toggle_popup(self.device_combo, self.btn_device_drop, "device")
+
+    def _update_device_note(self):
+        if not self._device_combos:
+            return
+        key = self._device_combos[0].currentData() or ""
+        home = getattr(self, "device_note", None)
+        page2 = getattr(self, "device_note2", None)
+        if key.startswith("input:"):
+            text, color = "当前是麦克风输入：听不到电脑里播放的声音，请切回带 ★ 的 [电脑声音]。", WARN
+            for note in (home, page2):
+                if note is not None:
+                    note.setText(text)
+                    note.setStyleSheet(f"color: {color};")
+        elif key.startswith("loopback:"):
+            if home is not None:
+                home.setText("当前在听这个输出设备的声音（回环采集）。")
+                home.setStyleSheet(f"color: {TEXT_3};")
+            if page2 is not None:
+                page2.setText("字幕翻译会用这个音频来源采集电脑里播放的声音。")
+                page2.setStyleSheet(f"color: {TEXT_3};")
+        else:
+            for note in (home, page2):
+                if note is not None:
+                    note.setText("")
+                    note.setStyleSheet(f"color: {TEXT_3};")
+
+    def _on_device_activated(self, index):
+        combo = self.sender()
+        if combo not in self._device_combos:
+            combo = self._device_combos[0]
+        if index < 0:
+            return
+        self._set_device_key(combo.itemData(index) or "")
+
+    def _set_device_key(self, key):
+        """切换音频来源：写配置、同步首页与 02 页的下拉框、刷新提示。"""
+        self.cfg["device_key"] = key
+        save_config(self.cfg)
+        for combo in self._device_combos:
+            idx = combo.findData(key)
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+        self._update_device_note()
+        log.info("device_key -> %s", key)
+        label = self._device_combos[0].currentText() if self._device_combos else ""
+        if key.startswith("input:"):
+            self._notify_idle("音频来源：麦克风输入（听不到电脑声音）")
+        else:
+            self._notify_idle(f"音频来源：{(label or '未选择')[:26]}")
+
+    # ---------- 语音输入：麦克风列表 ----------
+
+    def _reload_voice_mics(self):
+        cur = ""
+        if self._voice_mic_combos:
+            cur = self._voice_mic_combos[0].currentData() or ""
+        saved = self.cfg.get("voice_mic_key", "")
+        mics = list_inputs()
+        keys = [m["key"] for m in mics]
+        sel = 0
+        for pref in (cur, saved):
+            if pref and pref in keys:
+                sel = keys.index(pref)
+                break
+        for combo in self._voice_mic_combos:
+            combo.blockSignals(True)
+            combo.clear()
+            for m in mics:
+                combo.addItem(m["label"], m["key"])
+            if mics:
+                combo.setCurrentIndex(sel)
+            combo.blockSignals(False)
+        self._update_voice_mic_note()
+
+    def _toggle_voice_mic_popup(self):
+        self._toggle_popup(self.voice_mic_combo, self.btn_voice_mic_drop, "voicemic")
+
+    def _sync_voice_mic_combos(self, key):
+        for combo in self._voice_mic_combos:
+            idx = combo.findData(key)
+            if idx >= 0:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+
+    def _update_voice_mic_note(self):
+        no_mic = (not self._voice_mic_combos) or self._voice_mic_combos[0].count() == 0
+        for note in self._voice_mic_notes:
+            if no_mic:
+                note.setText("没有找到麦克风：请检查系统录音设备，或点「刷新」重新扫描。")
+                note.setStyleSheet(f"color: {WARN};")
+            else:
+                note.setText("语音输入会用这个麦克风采集你说的中文。")
+                note.setStyleSheet(f"color: {TEXT_3};")
+
+    def _set_voice_mic_key(self, key):
+        self.cfg["voice_mic_key"] = key
+        save_config(self.cfg)
+        self._sync_voice_mic_combos(key)
+        self._update_voice_mic_note()
+        log.info("voice_mic_key -> %s", key)
+        if not self.running and not self.voice_running:
+            label = self.voice_mic_combo.currentText() if self._voice_mic_combos else ""
+            self._set_status("idle", f"语音输入麦克风：{(label or '默认输入')[:26]}")
+
+    def _on_voice_mic_activated(self, index):
+        combo = self.sender()
+        if combo not in self._voice_mic_combos:
+            combo = self._voice_mic_combos[0]
+        if index < 0:
+            return
+        self._set_voice_mic_key(combo.itemData(index) or "")
+
+    def _wheel_combo(self, combo, kind, steps):
+        """滚轮切换下拉框选项（循环）。"""
+        n = combo.count()
+        if n == 0 or not combo.isEnabled():
+            return
+        combo.setCurrentIndex((combo.currentIndex() + steps) % n)
+        if kind == "device":
+            self._set_device_key(combo.currentData() or "")
+        elif kind == "voicemic":
+            self._set_voice_mic_key(combo.currentData() or "")
+
+    # ================= 托盘 =================
+    def _build_tray(self):
+        self.tray = QSystemTrayIcon(self.icon, self)
+        self.tray.setToolTip("KOEVRA")
+        menu = QMenu()
+        self.act_show_win = QAction("显示主窗口", self)
+        self.act_toggle_overlay = QAction("显示/隐藏字幕", self)
+        self.act_quit = QAction("退出", self)
+        menu.addAction(self.act_show_win)
+        menu.addAction(self.act_toggle_overlay)
+        menu.addSeparator()
+        menu.addAction(self.act_quit)
+        self.tray.setContextMenu(menu)
+        self.act_show_win.triggered.connect(self._show_from_tray)
+        self.act_toggle_overlay.triggered.connect(self._toggle_overlay_visible)
+        self.act_quit.triggered.connect(self._quit)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    # ================= 信号连接 =================
+    def _connect_signals(self):
+        self.btn_start.clicked.connect(self._start)
+        self.btn_stop.clicked.connect(self._stop)
+        self.btn_refresh.clicked.connect(lambda: self._reload_devices(announce=True))
+        self.device_combo.activated.connect(self._on_device_activated)
+        self.btn_device_drop.clicked.connect(self._toggle_device_popup)
+        self.btn_device_drop2.clicked.connect(
+            lambda: self._toggle_popup(self.device_combo2, self.btn_device_drop2, "device"))
+        self.btn_refresh2.clicked.connect(lambda: self._reload_devices(announce=True))
+        self.device_combo2.activated.connect(self._on_device_activated)
+        self.btn_save_key.clicked.connect(self._save_key)
+        self.btn_key_drop.clicked.connect(self._toggle_key_popup)
+        self.key_combo.activated.connect(self._on_key_activated)
+        self.key_combo.editTextChanged.connect(lambda _t: self._apply_key_echo())
+        self.btn_clear.clicked.connect(self._clear)
+        self.btn_preview.clicked.connect(self._preview)
+        self.btn_save.clicked.connect(self._save_all)
+        self.btn_move.toggled.connect(self._on_move_toggled)
+        self.show_key.toggled.connect(lambda _on: self._apply_key_echo())
+        self.chk_src.toggled.connect(self._on_show_src)
+        self.chk_furigana.toggled.connect(self._on_furigana)
+        self.scene_seg.changed.connect(self._on_scene_changed)
+        self.scene_seg2.changed.connect(self._on_scene_changed)
+        self.style_seg.changed.connect(self._on_style_target_changed)
+        self.btn_sub_style.clicked.connect(lambda: self._goto_style("sub"))
+        self.btn_voice_style.clicked.connect(lambda: self._goto_style("voice"))
+        self.hist_dir_seg.changed.connect(self._on_history_dir_changed)
+        self.btn_hist_days_drop.clicked.connect(
+            lambda: self._toggle_popup(self.hist_days_combo, self.btn_hist_days_drop, "histdays"))
+        self.btn_hist_days_apply.clicked.connect(self._apply_history_days)
+        self.btn_hist_export.clicked.connect(self._on_history_export)
+        self.btn_hist_refresh.clicked.connect(self._refresh_history_view)
+        self.btn_hist_clear.clicked.connect(self._on_history_clear)
+        for seg in self._voice_lang_segs:
+            seg.changed.connect(self._on_voice_lang_changed)
+        self.btn_voice_mic_drop.clicked.connect(self._toggle_voice_mic_popup)
+        self.btn_voice_mic_refresh.clicked.connect(lambda: self._reload_devices(announce=True))
+        self.voice_mic_combo.activated.connect(self._on_voice_mic_activated)
+        self.btn_voice_mic_drop2.clicked.connect(
+            lambda: self._toggle_popup(self.voice_mic_combo2, self.btn_voice_mic_drop2, "voicemic"))
+        self.btn_voice_mic_refresh2.clicked.connect(lambda: self._reload_devices(announce=True))
+        self.voice_mic_combo2.activated.connect(self._on_voice_mic_activated)
+        self.btn_sub_start.clicked.connect(self._start_sub)
+        self.btn_sub_stop.clicked.connect(self._stop_sub)
+        self.btn_voice_start.clicked.connect(self._start_voice)
+        self.btn_voice_stop.clicked.connect(self._stop_voice)
+        self.gloss_edit.textChanged.connect(self._on_glossary_changed)
+        self.prompt_edit.textChanged.connect(self._on_prompt_changed)
+        self.overlay.geometry_changed.connect(lambda x, y, w: self._on_overlay_moved("sub", x, y, w))
+        self.overlay_v.geometry_changed.connect(lambda x, y, w: self._on_overlay_moved("voice", x, y, w))
+
+    # ================= 配置回调 =================
+    # ---------- 字幕样式：外翻中（sub）/ 中翻外（voice）各一套 ----------
+    def _style(self, key=None):
+        """取某一路字幕的样式字典（不传 key 取当前设置页正在调整的那一路）。"""
+        key = key or self.cfg.get("style_target", "sub")
+        if key not in ("sub", "voice"):
+            key = "sub"
+        styles = self.cfg.setdefault("styles", {})
+        st = styles.get(key)
+        if not isinstance(st, dict):
+            st = {k: self.cfg.get(k, d) for k, d in STYLE_DEFAULTS.items()}
+            styles[key] = st
+        return st
+
+    def _style_target_index(self):
+        key = self.cfg.get("style_target", "sub")
+        for i, (code, _label) in enumerate(STYLE_TARGETS):
+            if code == key:
+                return i
+        return 0
+
+    def _sync_style_seg(self):
+        if hasattr(self, "style_seg"):
+            self.style_seg.setCurrentIndex(self._style_target_index())
+
+    def _load_style_controls(self):
+        """把当前选中方向的样式值灌进设置页的字幕样式控件（不触发回调）。"""
+        if not hasattr(self, "sl_font"):
+            return
+        st = self._style()
+        rows = ((self.sl_font, self.lab_font, "font_size", lambda x: f"{x}px", 14, 34),
+                (self.sl_lines, self.lab_lines, "max_lines", lambda x: f"{x} 行", 1, 5),
+                (self.sl_alpha, self.lab_alpha, "bg_opacity", lambda x: f"{x}%", 10, 90),
+                (self.sl_width, self.lab_width, "overlay_width", lambda x: f"{x}px", 480, 1200))
+        for sl, lab, key, fmt, lo, hi in rows:
+            val = max(lo, min(hi, int(st.get(key, lo))))
+            sl.blockSignals(True)
+            sl.setValue(val)
+            sl.blockSignals(False)
+            lab.setText(fmt(val))
+        for chk, key in ((self.chk_src, "show_source"), (self.chk_furigana, "furigana")):
+            chk.blockSignals(True)
+            chk.setChecked(bool(st.get(key, True)))
+            chk.blockSignals(False)
+
+    def _on_style_target_changed(self, index):
+        if index < 0 or index >= len(STYLE_TARGETS):
+            return
+        self.style_seg.setCurrentIndex(index)
+        key, label = STYLE_TARGETS[index]
+        if key == self.cfg.get("style_target", "sub"):
+            return
+        self._release_move_mode()   # 正在拖旧方向的悬浮窗时先锁回去
+        self.cfg["style_target"] = key
+        save_config(self.cfg)
+        self._sync_style_seg()
+        self._load_style_controls()
+        log.info("style_target -> %s (%s)", key, label)
+
+    def _goto_style(self, target):
+        """从 02 / 03 页跳到「设置 → 字幕样式」，并切到对应方向。"""
+        if target in ("sub", "voice"):
+            self._release_move_mode()
+            self.cfg["style_target"] = target
+            save_config(self.cfg)
+        self._sync_style_seg()
+        self._load_style_controls()
+        self._on_nav(PAGE_SETTINGS)
+
+        def _scroll():
+            try:
+                y = max(0, self._sec_style.mapTo(self._settings_scroll.widget(), self._sec_style.rect().topLeft()).y() - 6)
+                self._settings_scroll.verticalScrollBar().setValue(y)
+            except Exception:
+                pass
+        QTimer.singleShot(0, _scroll)
+
+    def _on_font(self, v):
+        self._style()["font_size"] = v
+        self._apply_overlay_style()
+        save_config(self.cfg)
+
+    def _on_lines(self, v):
+        self._style()["max_lines"] = v
+        if self.cfg.get("style_target", "sub") == "voice":
+            self.voice_buf.set_max_lines(v)
+        else:
+            self.buf.set_max_lines(v)
+        self._refresh_overlay()
+        save_config(self.cfg)
+
+    def _on_alpha(self, v):
+        self._style()["bg_opacity"] = v
+        self._apply_overlay_style()
+        save_config(self.cfg)
+
+    def _on_width(self, v):
+        self._style()["overlay_width"] = v
+        self._apply_overlay_style()
+        save_config(self.cfg)
+
+    def _on_show_src(self, on):
+        self._style()["show_source"] = bool(on)
+        self._apply_overlay_style()
+        save_config(self.cfg)
+
+    def _on_furigana(self, on):
+        self._style()["furigana"] = bool(on)
+        self._apply_overlay_style()
+        save_config(self.cfg)
+
+    def _on_glossary_changed(self):
+        self.cfg["glossary"] = self.gloss_edit.toPlainText()
+        self._refresh_overlay()
+        save_config(self.cfg)
+
+    def _on_prompt_changed(self):
+        self.cfg["system_prompt"] = self.prompt_edit.toPlainText()
+        prompts = self.cfg.setdefault("prompts", {})
+        prompts[self.cfg.get("scenario", "game")] = self.cfg["system_prompt"]
+        if self.running and self.client is not None:
+            self.client.system_prompt = self.cfg["system_prompt"]
+        save_config(self.cfg)
+
+    # ---------- 使用场景（游戏 / 直播 / 视频） ----------
+    def _scene_index(self):
+        cur = self.cfg.get("scenario", "game")
+        for i, (code, _label) in enumerate(SCENES):
+            if code == cur:
+                return i
+        return 0
+
+    def _on_scene_changed(self, index):
+        if index < 0 or index >= len(SCENES):
+            return
+        for seg in self._scene_segs:
+            seg.setCurrentIndex(index)
+        old = self.cfg.get("scenario", "game")
+        new = SCENES[index][0]
+        if new == old:
+            return
+        prompts = self.cfg.setdefault("prompts", {})
+        prompts[old] = self.prompt_edit.toPlainText()
+        self.cfg["scenario"] = new
+        if not prompts.get(new, "").strip():
+            prompts[new] = DEFAULT_PROMPTS.get(new, "")
+        self.prompt_edit.blockSignals(True)
+        self.prompt_edit.setPlainText(prompts[new])
+        self.prompt_edit.blockSignals(False)
+        self.cfg["system_prompt"] = prompts[new]
+        save_config(self.cfg)
+        log.info("scenario -> %s", new)
+        self._notify_idle(f"使用场景已切换为{SCENES[index][1]}，重新开始翻译后生效")
+
+    def _on_overlay_moved(self, kind, x, y, w):
+        kx, ky = ("voice_overlay_x", "voice_overlay_y") if kind == "voice" else ("overlay_x", "overlay_y")
+        self.cfg[kx] = int(x)
+        self.cfg[ky] = int(y)
+        save_config(self.cfg)
+
+    def _overlay_for(self, kind):
+        return self.overlay_v if kind == "voice" else self.overlay
+
+    def _apply_overlay_style(self):
+        for ov in (self.overlay, self.overlay_v):
+            ov.apply_style()
+
+    def _release_move_mode(self):
+        """切换样式方向 / 跳设置页前，先把当前可拖动的悬浮窗锁回去。"""
+        if hasattr(self, "btn_move") and self.btn_move.isChecked():
+            self.btn_move.setChecked(False)   # 触发 toggled -> _on_move_toggled(False)
+
+    def _on_move_toggled(self, on):
+        kind = self.cfg.get("style_target", "sub")
+        ov = self._overlay_for(kind)
+        if not on:
+            # 锁回时撤掉「按住这里拖动字幕框」提示，恢复实际内容（没内容就自动隐藏）
+            if not self._previewing and ov._preview is not None:
+                ov.set_preview(None)
+                self._refresh_overlay()
+            ov.set_locked(True)
+            self.btn_move.setText("移动字幕")
+            return
+        ov.set_locked(False)
+        self.btn_move.setText("锁定字幕")
+        running = self.voice_running if kind == "voice" else self.running
+        if not running:
+            ov.set_preview({"kind": kind, "lines": [], "dst": "按住这里拖动字幕框", "src": ""})
+
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self._show_from_tray()
+
+    def _show_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _toggle_overlay_visible(self):
+        ovs = (self.overlay, self.overlay_v)
+        if self.overlay.isVisible() or self.overlay_v.isVisible():
+            for ov in ovs:
+                ov.hide()
+        else:
+            for ov in ovs:
+                if ov._items or not ov.locked:
+                    ov.show()
+
+    def _save_all(self):
+        key = self._current_key()
+        if key:
+            self._add_or_select_key(key)
+        self.cfg["glossary"] = self.gloss_edit.toPlainText()
+        self.cfg["system_prompt"] = self.prompt_edit.toPlainText()
+        self.cfg.setdefault("prompts", {})[self.cfg.get("scenario", "game")] = self.cfg["system_prompt"]
+        self.cfg["device_key"] = self.device_combo.currentData() or ""
+        self.cfg["voice_mic_key"] = self.voice_mic_combo.currentData() or ""
+        save_config(self.cfg)
+        self._notify_idle("设置已保存")
+
+    # ================= 启停 =================
+    def _key_name(self):
+        keys = self.cfg.get("api_keys", [])
+        idx = self.cfg.get("key_index", 0)
+        if 0 <= idx < len(keys):
+            return keys[idx].get("name", "Key")
+        return "Key"
+
+    def _ensure_key(self):
+        key = self._current_key()
+        if not key:
+            QMessageBox.warning(self, "缺少 API Key", "请先粘贴 Gemini API Key，点「保存」后再开始。")
+            return None
+        if not any(k["key"] == key for k in self.cfg.get("api_keys", [])):
+            self._add_or_select_key(key)
+        self.cfg["api_key"] = key
+        return key
+
+    def _save_controls(self):
+        self.cfg["device_key"] = self.device_combo.currentData() or ""
+        self.cfg["voice_mic_key"] = self.voice_mic_combo.currentData() or ""
+        self.cfg["system_prompt"] = self.prompt_edit.toPlainText()
+        save_config(self.cfg)
+
+    def _make_capture(self):
+        bridge = self._sess_sig
+        return AudioCapture(
+            self.cfg.get("device_key", ""), self.audio_q,
+            on_level=lambda v, s=bridge: s.level.emit(v),
+            on_error=lambda m, s=bridge: s.error.emit("音频采集失败：" + m),
+        )
+
+    # ---------- 字幕方向：外语 → 中文 ----------
+    def _start_sub(self):
+        if self.running:
+            return False
+        key = self._ensure_key()
+        if not key:
+            return False
+        self._save_controls()
+        self.buf.reset()
+        self.audio_q = queue.Queue(maxsize=40)
+        self._capture_restart_times = []
+        bridge = AppSignals()
+        bridge.source.connect(self._on_source)
+        bridge.target.connect(self._on_target)
+        bridge.status.connect(self._on_status)
+        bridge.info.connect(self._on_info)
+        bridge.error.connect(self._on_error)
+        bridge.level.connect(self._on_level)
+        bridge.latency.connect(self._on_latency)
+        self._sess_sig = bridge
+        log.info("subtitle start: key=%s device=%s model=%s scenario=%s",
+                 self._key_name(), self.cfg["device_key"], self.cfg.get("model"), self.cfg.get("scenario"))
+        self.capture = self._make_capture()
+        self.client = GeminiLiveClient(
+            key, self.cfg.get("model", "gemini-4-live-translate"),
+            "auto", self.cfg.get("target_lang", "zh-CN"),
+            self.cfg.get("system_prompt", ""), self.audio_q, bridge,
+        )
+        self.running = True
+        self._session_t0 = time.time()
+        for lab in (self.latency_label, self.sub_latency):
+            lab.setText("—")
+            lab.setStyleSheet(f"color: {TEXT_3};")
+        self.latency_label.setVisible(True)
+        self.sub_latency.setVisible(True)
+        self._set_running_ui()
+        self.capture.start()
+        self.client.start()
+        self.timer.start()
+        self._set_status("connecting", "连接中…")
+        self.overlay.set_placeholder("待命")   # 字幕框立刻出现「待命」，第一句字幕后自动替换
+        self._refresh_overlay()
+        return True
+
+    def _stop_sub(self):
+        if not self.running:
+            return
+        self.running = False
+        try:
+            if self.client is not None:
+                self.client.stop()
+        except Exception:
+            pass
+        try:
+            if self.capture is not None:
+                self.capture.stop()
+        except Exception:
+            pass
+        self.client = None
+        self.capture = None
+        self.audio_q = None
+        self._sess_sig = None
+        self._session_t0 = None
+        log.info("subtitle stop")
+        # 停止字幕方向：清空字幕与会话统计（语音输入方向的内容保留）
+        self.buf.reset()
+        self.overlay.set_content([], "", "")
+        self.overlay.set_placeholder("")
+        self.session_label.setText("已翻译 0 句 · 00:00")
+        self.session_num.setText("00")
+        self.sub_session_label.setText("已翻译 0 句 · 00:00")
+        self.sub_session_num.setText("00")
+        self.latency_label.setVisible(False)
+        self.latency_label.setText("")
+        self.sub_latency.setVisible(False)
+        self.sub_latency.setText("")
+        for bar, pct, cap in ((self.level_bar, self.level_pct, self.level_caption),
+                              (self.sub_level_bar, self.sub_level_pct, self.sub_level_caption)):
+            bar.set(0)
+            pct.setText("0%")
+            cap.setText("等待声音")
+            cap.setStyleSheet(f"color: {TEXT_3};")
+        self._set_status("idle", "已停止")
+        if not self.voice_running:
+            self.timer.stop()
+        self._set_running_ui()
+        self._refresh_overlay()
+
+    # ---------- 语音输入方向：中文 → 外语 ----------
+    def _start_voice(self):
+        if self.voice_running:
+            return False
+        key = self._ensure_key()
+        if not key:
+            return False
+        self._save_controls()
+        self.voice_buf.reset()
+        self.voice_running = True
+        self._voice_t0 = time.time()
+        self.v_latency.setText("—")
+        self.v_latency.setStyleSheet(f"color: {TEXT_3};")
+        self.v_latency.setVisible(True)
+        self._start_voice_session()
+        self._set_voice_status("connecting", "连接中…")
+        self.overlay_v.set_placeholder("待命")
+        self.timer.start()
+        self._set_running_ui()
+        self._refresh_overlay()
+        return True
+
+    def _stop_voice(self):
+        if not self.voice_running:
+            return
+        self.voice_running = False
+        self._stop_voice_session()
+        self._voice_t0 = None
+        log.info("voice stop")
+        self.voice_buf.reset()
+        self.overlay_v.set_content([], "", "")
+        self.overlay_v.set_placeholder("")
+        self.v_latency.setVisible(False)
+        self.v_latency.setText("")
+        self.v_session_label.setText("已翻译 0 句 · 00:00")
+        self.v_session_num.setText("00")
+        self.v_level_bar.set(0)
+        self.v_level_pct.setText("0%")
+        self.v_level_caption.setText("等待声音")
+        self.v_level_caption.setStyleSheet(f"color: {TEXT_3};")
+        self._set_voice_status("idle", "已停止")
+        if not self.running:
+            self.timer.stop()
+        self._set_running_ui()
+        self._refresh_overlay()
+
+    # ---------- 一键开翻（主页：两个方向一起启停） ----------
+    def _start(self):
+        if self.running and self.voice_running:
+            return
+        if not self._ensure_key():
+            return
+        if not self.running:
+            self._start_sub()
+        if not self.voice_running:
+            self._start_voice()
+
+    def _stop(self):
+        self._stop_sub()
+        self._stop_voice()
+        self._set_running_ui()
+
+    def _clear(self):
+        self.buf.reset()
+        self.voice_buf.reset()
+        for ov in (self.overlay, self.overlay_v):
+            ov.set_content([], "", "")
+            ov.set_preview(None)
+            ov.set_placeholder("")
+        self._preview_overlay = None
+
+    def _preview(self):
+        if self._previewing:
+            return
+        self._previewing = True
+        kind = self.cfg.get("style_target", "sub")
+        ov = self._overlay_for(kind)
+        sample = PREVIEW_VOICE if kind == "voice" else PREVIEW
+        self._preview_overlay = ov
+        ov.set_preview(sample)
+        QTimer.singleShot(4200, self._end_preview)
+
+    def _end_preview(self):
+        self._previewing = False
+        ov = self._preview_overlay or self.overlay
+        self._preview_overlay = None
+        ov.set_preview(None)
+        self._refresh_overlay()
+
+    def _quit(self):
+        self._stop()
+        self.tray.hide()
+        QApplication.quit()
+
+    def closeEvent(self, e):  # noqa: N802
+        self._stop()
+        self.tray.hide()
+        e.accept()
+        QApplication.quit()
+
+    # ================= 运行期 =================
+    def _set_running_ui(self, _running=None):
+        sub = self.running
+        vox = self.voice_running
+        any_run = sub or vox
+        self.btn_start.setEnabled(not (sub and vox))
+        self.btn_stop.setEnabled(any_run)
+        self.btn_sub_start.setEnabled(not sub)
+        self.btn_sub_stop.setEnabled(sub)
+        self.btn_voice_start.setEnabled(not vox)
+        self.btn_voice_stop.setEnabled(vox)
+        for w in (self.key_combo, self.btn_key_drop, self.btn_save_key):
+            w.setEnabled(not any_run)
+        for w in (self.device_combo, self.btn_device_drop, self.btn_refresh, self.scene_seg,
+                  self.device_combo2, self.btn_device_drop2, self.btn_refresh2, self.scene_seg2):
+            w.setEnabled(not sub)
+        for w in (self.voice_lang_seg, self.voice_lang_seg2,
+                  self.voice_mic_combo, self.btn_voice_mic_drop, self.btn_voice_mic_refresh,
+                  self.voice_mic_combo2, self.btn_voice_mic_drop2, self.btn_voice_mic_refresh2):
+            w.setEnabled(not vox)
+
+    def _is_current(self):
+        return self._sess_sig is not None and self.sender() is self._sess_sig
+
+    @staticmethod
+    def _worst_kind(a, b):
+        order = {"error": 4, "reconnecting": 3, "connecting": 2, "ready": 1, "idle": 0}
+        return a if order.get(a, 0) >= order.get(b, 0) else b
+
+    def _apply_home_status(self):
+        """主页状态行 + 侧栏状态：字幕方向优先，只有语音输入在跑时显示语音输入状态。"""
+        sub_kind, sub_text = self._sub_state
+        v_kind, v_text = self._voice_state
+        if self.running and self.voice_running:
+            kind = self._worst_kind(sub_kind, v_kind)
+            short = {"connecting": "连接中…", "ready": "就绪", "reconnecting": "重连中…",
+                     "error": "出错", "idle": "未连接"}.get(v_kind, v_text)
+            text = f"{sub_text} · 语音输入{short}"
+        elif self.running:
+            kind, text = sub_kind, sub_text
+        elif self.voice_running:
+            kind, text = v_kind, f"语音输入：{v_text}"
+        else:
+            kind = "idle"
+            text = "已停止" if "已停止" in (sub_text, v_text) else "未开始"
+        dot_c, tag, side_text, side_c = _STATUS.get(kind, _STATUS["idle"])
+        self.status_dot.set_color(dot_c)
+        self.status_label.setText(text)
+        self.state_tag.setText(tag)
+        self.state_tag.setStyleSheet(f"color: {dot_c};")
+        self.side_dot.set_color(side_c)
+        self.side_dot.set_pulse(kind in ("ready", "connecting", "reconnecting"))
+        self.status_dot.set_pulse(kind in ("ready", "connecting", "reconnecting"))
+        self.side_state.setText(side_text)
+        self.side_state.setStyleSheet(f"color: {side_c};")
+
+    def _notify_idle(self, text):
+        """普通操作提示：只在字幕方向没在跑时写到 02 页状态行；
+        运行中只记日志，否则会把「已连接 · 正在翻译」覆盖成 idle（侧栏/主页状态跟着变错）。"""
+        log.info("notice: %s", text)
+        if not self.running:
+            self._set_status("idle", text)
+
+    def _set_status(self, kind, text):
+        """字幕方向（外语 → 中文）状态。"""
+        log.info("status=%s %s", kind, text)
+        self._sub_state = (kind, text)
+        dot_c, tag = _STATUS.get(kind, _STATUS["idle"])[:2]
+        self.sub_dot.set_color(dot_c)
+        self.sub_dot.set_pulse(kind in ("ready", "connecting", "reconnecting"))
+        self.sub_label.setText(text)
+        self.sub_tag.setText(tag)
+        self.sub_tag.setStyleSheet(f"color: {dot_c};")
+        self._apply_home_status()
+
+    def _set_voice_status(self, kind, text):
+        """语音输入方向（中文 → 外语）状态。"""
+        log.info("voice status=%s %s", kind, text)
+        self._voice_state = (kind, text)
+        dot_c, tag = _STATUS.get(kind, _STATUS["idle"])[:2]
+        self.v_dot.set_color(dot_c)
+        self.v_dot.set_pulse(kind in ("ready", "connecting", "reconnecting"))
+        self.v_label.setText(text)
+        self.v_tag.setText(tag)
+        self.v_tag.setStyleSheet(f"color: {dot_c};")
+        self._apply_home_status()
+
+    def _on_status(self, s):
+        if not self._is_current():
+            return
+        if s == "connecting":
+            self._set_status("connecting", "连接中…")
+        elif s == "ready":
+            self._set_status("ready", "已连接 · 正在翻译")
+        elif s == "reconnecting":
+            self._set_status("reconnecting", "重连中…")
+            for lab in (self.latency_label, self.sub_latency):
+                lab.setText("—")
+                lab.setStyleSheet(f"color: {TEXT_3};")
+        elif s == "error":
+            self.overlay.set_placeholder("")
+            self._set_status("error", "连接失败")
+        elif s == "stopped":
+            if self.running:
+                self.overlay.set_placeholder("")
+                self._set_status("idle", "已停止")
+
+    def _on_info(self, msg):
+        if not self._is_current():
+            return
+        log.info("info: %s", msg)
+        kind, _ = self._sub_state
+        self._sub_state = (kind, msg[:60])
+        self.sub_label.setText(msg[:60])
+        self.sub_label.setToolTip(msg)
+        self.status_label.setToolTip(msg)
+        self._apply_home_status()
+
+    def _on_error(self, msg):
+        if not self._is_current():
+            return
+        log.warning("error: %s", msg)
+        self.overlay.set_placeholder("")
+        self._set_status("error", msg[:60])
+        self.sub_label.setToolTip(msg)
+        self.status_label.setToolTip(msg)
+
+    def _on_level(self, v):
+        if not self._is_current():
+            return
+        self._last_level = time.time()
+        active = v > 6
+        for bar, pct, cap in ((self.level_bar, self.level_pct, self.level_caption),
+                              (self.sub_level_bar, self.sub_level_pct, self.sub_level_caption)):
+            bar.set(v)
+            pct.setText(f"{int(v)}%")
+            cap.setText("收音中" if active else "等待声音")
+            cap.setStyleSheet(f"color: {TEXT_2 if active else TEXT_3};")
+
+    def _on_latency(self, ms):
+        if not self._is_current():
+            return
+        ms = int(ms)
+        if ms > 350:
+            color = DANGER
+        elif ms > 150:
+            color = WARN
+        else:
+            color = TEXT_2
+        for lab in (self.latency_label, self.sub_latency):
+            lab.setText(f"{ms}ms")
+            lab.setStyleSheet(f"color: {color};")
+            lab.setToolTip(f"到 Gemini 服务器的网络往返延迟：{ms} ms（WebSocket ping）")
+
+    def _on_source(self, frag):
+        if not self._is_current():
+            return
+        if self.buf.add_source(frag):
+            self._refresh_overlay()
+
+    def _on_target(self, frag):
+        if not self._is_current():
+            return
+        if self.buf.add_target(frag):
+            self._refresh_overlay()
+
+    def _tick(self):
+        changed = self.buf.tick()
+        if self.voice_buf.tick():
+            changed = True
+        if changed:
+            self._refresh_overlay()
+        # 电平条回落
+        if time.time() - self._last_level > 0.35:
+            for bar, pct, cap in ((self.level_bar, self.level_pct, self.level_caption),
+                                  (self.sub_level_bar, self.sub_level_pct, self.sub_level_caption)):
+                if bar._progress > 0:
+                    bar.set(0)
+                    pct.setText("0%")
+                    cap.setText("等待声音")
+                    cap.setStyleSheet(f"color: {TEXT_3};")
+        if time.time() - self._last_voice_level > 0.35 and self.v_level_bar._progress > 0:
+            self.v_level_bar.set(0)
+            self.v_level_pct.setText("0%")
+            self.v_level_caption.setText("等待声音")
+            self.v_level_caption.setStyleSheet(f"color: {TEXT_3};")
+        # 字幕采集心跳：线程挂掉或超过 4 秒没有数据 → 自动重启
+        if self.running and self.capture is not None:
+            cap = self.capture
+            now = time.time()
+            stalled = (not cap.is_alive()) or (cap.last_data_at and now - cap.last_data_at > 4.0)
+            if stalled and now - self._last_capture_restart > 3.0:
+                self._restart_capture()
+        # 语音输入麦克风心跳
+        if self.voice_running and self._voice_capture is not None:
+            vcap = self._voice_capture
+            now = time.time()
+            stalled = (not vcap.is_alive()) or (vcap.last_data_at and now - vcap.last_data_at > 4.0)
+            if stalled and now - self._last_voice_capture_restart > 3.0:
+                self._restart_voice_capture()
+        # 字幕方向会话统计
+        if self.running and self._session_t0:
+            n = int(self.buf.total_dst)
+            elapsed = int(time.time() - self._session_t0)
+            txt = f"已翻译 {n} 句 · {elapsed // 60:02d}:{elapsed % 60:02d}"
+            self.session_label.setText(txt)
+            self.session_num.setText(f"{n:02d}")
+            self.sub_session_label.setText(txt)
+            self.sub_session_num.setText(f"{n:02d}")
+        # 语音输入方向会话统计
+        if self.voice_running and self._voice_t0:
+            n = int(self.voice_buf.total_dst)
+            elapsed = int(time.time() - self._voice_t0)
+            self.v_session_label.setText(f"已翻译 {n} 句 · {elapsed // 60:02d}:{elapsed % 60:02d}")
+            self.v_session_num.setText(f"{n:02d}")
+
+    def _restart_capture(self):
+        now = time.time()
+        self._last_capture_restart = now
+        self._capture_restart_times = [t for t in self._capture_restart_times if now - t < 60]
+        self._capture_restart_times.append(now)
+        log.warning("capture stalled/dead -> restart #%d in 60s", len(self._capture_restart_times))
+        try:
+            if self.capture is not None:
+                self.capture.stop()
+        except Exception:
+            pass
+        if self._sess_sig is None:
+            return
+        if len(self._capture_restart_times) > 5:
+            self._on_error("音频采集反复中断，请检查音频来源后点停止再开始")
+            return
+        self.capture = self._make_capture()
+        self.capture.start()
+        self._on_info("音频采集已自动重启")
+
+    def _restart_voice_capture(self):
+        now = time.time()
+        self._last_voice_capture_restart = now
+        self._voice_capture_restart_times = [t for t in self._voice_capture_restart_times if now - t < 60]
+        self._voice_capture_restart_times.append(now)
+        log.warning("voice capture stalled/dead -> restart #%d in 60s", len(self._voice_capture_restart_times))
+        try:
+            if self._voice_capture is not None:
+                self._voice_capture.stop()
+        except Exception:
+            pass
+        if self._voice_sig is None or not self.voice_running:
+            return
+        if len(self._voice_capture_restart_times) > 5:
+            self._set_voice_status("error", "麦克风采集反复中断，请检查麦克风后重试")
+            return
+        bridge = self._voice_sig
+        self._voice_capture = AudioCapture(
+            self.cfg.get("voice_mic_key", ""), self.voice_q,
+            on_level=lambda v, s=bridge: s.level.emit(v),
+            on_error=lambda m, s=bridge: s.error.emit("麦克风采集失败：" + m),
+            fallback_kind="input")
+        self._voice_capture.start()
+        self._set_voice_status(self._voice_state[0], "麦克风已自动重启")
+
+    def _glossary(self):
+        src = self.cfg.get("glossary", "")
+        if src != self._glossary_src:
+            pairs = []
+            for line in src.splitlines():
+                if "=" in line:
+                    a, _, b = line.partition("=")
+                    a = a.strip()
+                    if a:
+                        pairs.append((a, b.strip()))
+            self._glossary_cache = pairs
+            self._glossary_src = src
+        return self._glossary_cache or []
+
+    def _apply_glossary(self, text, pairs):
+        if not text or not pairs:
+            return text
+        for a, b in pairs:
+            if a in text:
+                text = text.replace(a, b)
+        return text
+
+    def _refresh_overlay(self):
+        if self._previewing:
+            return
+        pairs = self._glossary()
+        lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines]
+        dst_cur = self._apply_glossary(self.buf.dst_cur, pairs)
+        self.overlay.set_content(lines, dst_cur, self.buf.src_tail())
+        # 中翻外走独立悬浮窗：外语译文大字 + 中文原话小字
+        self.overlay_v.set_content(
+            list(self.voice_buf.dst_lines), self.voice_buf.dst_cur, self.voice_buf.src_tail())
+
+    # ================= 语音输入（说中文 → 外语译文显示在屏幕上） =================
+    def _voice_lang_index(self):
+        cur = self.cfg.get("voice_target", "ja-JP")
+        for i, (code, _label) in enumerate(VOICE_LANGS):
+            if code == cur:
+                return i
+        return 0
+
+    def _sync_voice_lang(self):
+        idx = self._voice_lang_index()
+        for seg in self._voice_lang_segs:
+            seg.setCurrentIndex(idx)
+
+    def _on_voice_lang_changed(self, index):
+        if index < 0 or index >= len(VOICE_LANGS):
+            return
+        code = VOICE_LANGS[index][0]
+        if code == self.cfg.get("voice_target", "ja-JP"):
+            return
+        self.cfg["voice_target"] = code
+        save_config(self.cfg)
+        self._sync_voice_lang()
+        log.info("voice_target -> %s", code)
+        if self.voice_running:
+            self._stop_voice_session()
+            self.voice_buf.reset()
+            self._refresh_overlay()
+            self._start_voice_session()
+            self._set_voice_status("connecting", "连接中…")
+
+    def _start_voice_session(self):
+        """语音输入：麦克风收中文 → 翻成外语文本（只显示，不播放）。"""
+        target = self.cfg.get("voice_target", "ja-JP")
+        prompt = self.cfg.get("voice_prompts", {}).get(target, "")
+        bridge = AppSignals()
+        bridge.source.connect(self._on_voice_src)
+        bridge.target.connect(self._on_voice_out)
+        bridge.status.connect(self._on_voice_status)
+        bridge.info.connect(self._on_voice_info)
+        bridge.error.connect(self._on_voice_error)
+        bridge.latency.connect(self._on_voice_latency)
+        bridge.level.connect(self._on_voice_level)
+        self._voice_sig = bridge
+        self.voice_q = queue.Queue(maxsize=80)
+        log.info("voice session start: target=%s key=%s", target, self._key_name())
+        self._voice_client = GeminiLiveClient(
+            self.cfg.get("api_key", ""), self.cfg.get("model", "gemini-4-live-translate"),
+            "zh-CN", target, prompt, self.voice_q, bridge, voice_mode=True)
+        self._voice_client.start()
+        mic_key = self.cfg.get("voice_mic_key", "")
+        log.info("voice mic: %s", mic_key or "(默认输入)")
+        self._voice_capture = AudioCapture(
+            mic_key, self.voice_q,
+            on_level=lambda v, s=bridge: s.level.emit(v),
+            on_error=lambda m, s=bridge: s.error.emit("麦克风采集失败：" + m),
+            fallback_kind="input")
+        self._voice_capture.start()
+
+    def _stop_voice_session(self):
+        for obj in (self._voice_client, self._voice_capture):
+            try:
+                if obj is not None:
+                    obj.stop()
+            except Exception:
+                pass
+        self._voice_client = None
+        self._voice_capture = None
+        self._voice_sig = None
+        self.voice_q = None
+
+    def _voice_is_current(self):
+        return self._voice_sig is not None and self.sender() is self._voice_sig
+
+    def _on_voice_status(self, s):
+        if not self._voice_is_current():
+            return
+        if s == "connecting":
+            self._set_voice_status("connecting", "连接中…")
+        elif s == "ready":
+            self._set_voice_status("ready", "已连接 · 麦克风常开")
+        elif s == "reconnecting":
+            self._set_voice_status("reconnecting", "重连中…")
+            self.v_latency.setText("—")
+            self.v_latency.setStyleSheet(f"color: {TEXT_3};")
+        elif s == "error":
+            self.overlay_v.set_placeholder("")
+            self._set_voice_status("error", "连接失败")
+        elif s == "stopped":
+            if self.voice_running:
+                self.overlay_v.set_placeholder("")
+                self._set_voice_status("idle", "已停止")
+
+    def _on_voice_info(self, msg):
+        if not self._voice_is_current():
+            return
+        log.info("voice info: %s", msg)
+        kind, _ = self._voice_state
+        self._voice_state = (kind, msg[:60])
+        self.v_label.setText(msg[:60])
+        self.v_label.setToolTip(msg)
+        self._apply_home_status()
+
+    def _on_voice_latency(self, ms):
+        if not self._voice_is_current():
+            return
+        ms = int(ms)
+        if ms > 350:
+            color = DANGER
+        elif ms > 150:
+            color = WARN
+        else:
+            color = TEXT_2
+        self.v_latency.setText(f"{ms}ms")
+        self.v_latency.setStyleSheet(f"color: {color};")
+        self.v_latency.setToolTip(f"到 Gemini 服务器的网络往返延迟：{ms} ms（WebSocket ping）")
+
+    def _on_voice_level(self, v):
+        if not self._voice_is_current():
+            return
+        self._last_voice_level = time.time()
+        active = v > 6
+        self.v_level_bar.set(v)
+        self.v_level_pct.setText(f"{int(v)}%")
+        self.v_level_caption.setText("收音中" if active else "等待声音")
+        self.v_level_caption.setStyleSheet(f"color: {TEXT_2 if active else TEXT_3};")
+
+    def _on_voice_error(self, msg):
+        if not self._voice_is_current():
+            return
+        log.warning("voice error: %s", msg)
+        self.overlay_v.set_placeholder("")
+        self._set_voice_status("error", msg[:60])
+        self.v_label.setToolTip(msg)
+
+    def _on_voice_src(self, frag):
+        # 麦克风听到的中文原话（底部小字）
+        if not self._voice_is_current():
+            return
+        if self.voice_buf.add_source(frag):
+            self._refresh_overlay()
+
+    def _on_voice_out(self, frag):
+        # 译出的外语（大字在上）
+        if not self._voice_is_current():
+            return
+        if self.voice_buf.add_target(frag):
+            self._refresh_overlay()

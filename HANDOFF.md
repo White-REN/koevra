@@ -1,0 +1,198 @@
+# KOEVRA 交接文档（Handoff）
+
+> 生成时间：2026-12-23 · 当前版本 **v1.0.0**（建 GitHub 仓库之前版本号固定 1.0.0，不再变动） · 项目目录 `C:\Users\r6952\Desktop\Project\valo-translator`
+
+---
+
+## 1. 这是什么
+
+基于 Gemini Live API（`gemini-4-live-translate`）的实时语音翻译工具，PySide6 桌面程序（Windows）：
+
+- **方向 A · 外语 → 中文（字幕）**：采集电脑声音（WASAPI 回环，可选 VB-CABLE 只听人声），自动识别语种（日/英/韩等），把译文以半透明悬浮字幕叠在屏幕最上层（鼠标穿透）；原文小字在下，日语汉字上方带假名注音（SudachiPy）。
+- **方向 B · 中文 → 外语（语音输入）**：麦克风常开，把说的中文实时翻成 日语/英语/韩语，**只显示文字**（外语大字在上、中文小字在下），不合成语音。
+- 两个方向可**独立启停**（02 / 03 页），首页「一键开翻」同时启停两者。
+- 04 页「字幕记录」：自动保存最近 7 天（可改 1/3/7/14/30 天）的字幕记录；05 页「设置」。
+- 使用场景（游戏 / 直播 / 视频）各一套提示词；术语替换；API Key 多把可切换；字幕样式按两路方向各一套。
+
+## 2. 快速开始
+
+```bat
+:: 源码运行（Python 3.13，依赖见 requirements.txt）
+启动.bat
+:: 或
+C:\Users\r6952\AppData\Local\Programs\Python\Python313\python.exe app.py
+```
+
+- 源码版配置：项目目录 `config.json`；日志：项目目录 `valo.log`
+- 安装版：`installer\output\KOEVRA-1.0.0-Setup.exe`（93.2 MB）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
+- 隐藏自检：`KOEVRA.exe --selftest` → 写 `<数据目录>\selftest.json`（窗口标题、数据目录、场景项、音频设备数、假名注音、overlay 尺寸）
+
+## 3. 打包
+
+```bash
+python build.py              # PyInstaller onedir + Inno Setup 6 → installer/output/KOEVRA-<ver>-Setup.exe
+python build.py --app-only   # 只出 dist/KOEVRA
+```
+
+需要：`pyinstaller`（已装）、Inno Setup 6（`%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`）。
+
+**改版本号要同步 4 处**：`build.py` 的 `APP_VERSION`、`installer/valo_translator.iss` 的 `AppVersion`、`main_window.py` 侧栏 `vX.Y.Z · GEMINI LIVE`、README 安装包文件名。（**当前版本 1.0.0 冻结：建 GitHub 仓库之前不再改版本号**，再打包直接覆盖同名 `KOEVRA-1.0.0-Setup.exe` 即可。）
+
+**打包踩过的坑（务必注意）**：
+
+1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.0.0 = 97,695,731 字节）和日志里的 `Successful compile`。
+2. 校验安装包完整性：文件末尾附近应能找到 `Inno Setup Setup Data` 标识（`data.rfind(...)` 在 size-1.5MB 左右，> 0 即完整）。
+3. 沙箱**禁止**运行安装包做静默安装测试（`/VERYSILENT` 会被安全策略拦截），只能靠 ISCC 成功 + 结构检查 + 打包版 `--selftest`；最终“双击下一步装完启动”需要用户确认。
+4. `build.py` 清理 `build/` 和 `dist/KOEVRA`，不会自动删旧安装包——打完手动删上一版 `installer/output/KOEVRA-*.exe`。
+
+## 4. 代码地图
+
+| 文件 | 职责 |
+|---|---|
+| `app.py` | 入口：`setup_logging()`（RotatingFileHandler → `APP_DIR/valo.log`）、`make_icon()`（读 `assets/KOEVRA.png`）、`--selftest`、建窗口 |
+| `config.py` | 默认配置 / 加载归一化 / 保存；`APP_DIR`（冻结态 `%LOCALAPPDATA%\KOEVRA`）、`resource_dir()`（冻结态 `sys._MEIPASS`）；`DEFAULT_PROMPTS`（game/live/video）、`SCENES`、`VOICE_LANGS`、`DEFAULT_VOICE_PROMPTS`（ja/en/ko，按目标语言）；`STYLE_KEYS`/`STYLE_DEFAULTS`/`STYLE_TARGETS`（字幕样式：`sub` 外翻中 / `voice` 中翻外 各一套，`_norm_style()` 归一化） |
+| `main_window.py`（~2560 行） | 全部界面与业务：侧边栏 5 页、控件、状态机、启停、设备列表、配置回调、字幕记录、托盘 |
+| `overlay.py` | 字幕悬浮窗 `SubtitleOverlay(cfg, kind="sub"|"voice")`：**每个方向一个独立窗口**（`MainWindow` 持有 `overlay`=外翻中、`overlay_v`=中翻外）。内容接口 `set_content(lines, dst_cur, src_tail)`（`set_voice_content` 是兼容别名）；样式只取 `cfg["styles"][kind]`（`_style()`，旧平铺配置回退顶层）：`_fonts()` 按本窗口字号，`_layout()` 按 kind 出 `dst/src`（外翻中，src 支持 ruby）或 `vdst_ruby/vdst/vsrc`（中翻外：译文是日语且 voice 样式 `furigana` 开、`cfg["voice_target"]=="ja-JP"` 时走 `vdst_ruby`——`_voice_ruby()` 判断，用按 dst 字号缩放的 `f_ruby_dst`，`_paint_ruby` 通用化支持 base/ruby 透明度参数；否则纯文本 `vdst`，vsrc 中文原话纯文本），`_recalc()` 用本窗口宽度/透明度；`set_preview(preview)` 只接受 `kind` 为空或等于自己 kind 的预览；位置 `overlay_x/y`（sub）与 `voice_overlay_x/y`（voice），首次默认水平居中、离屏底 130px（voice 再高 170px，避免两窗口重叠），拖动松手发 `geometry_changed(x, y, w)`；`apply_style()` 重排；`set_placeholder(text)` 待命占位（如「待命」）：`_placeholder` 非空且无实录条目/预览时窗口显示居中呼吸小字（`placeholder_t` 1500ms 循环），`_sync_visibility()` 把 `_placeholder` 也算作可见条件，有实录内容自动让位，传空清除 |
+| `furigana.py` | SudachiPy 分词取读音 → `(base, ruby)` 片段；不可用时退化纯文本 |
+| `subtitle.py` | `SubtitleBuffer`：流式片段拼接、断句（`SENT_END` 含 `。！？!?….`）、`max_lines`、`tidy`（仅日语去空格，非日语保留空格）、`total_dst`、`src_tail()`；`on_final(text)` 回调：每收尾一句译文触发（字幕记录用；空回调异常被吞掉不影响字幕） |
+| `gemini_live.py` | Live WebSocket 客户端线程：setup（`translationConfig.targetLanguageCode`、`inputAudioTranscription`（字幕方向 `{}` 自动识别；语音方向 `{"languageCodes":["zh-CN"]}`）、`outputAudioTranscription`）、`_sender/_receiver/_pinger`（3s ping 上报 `sig.latency`）、自动重连+指数退避、`sessionResumption` 句柄续接、`voice_mode=True` 时把 `modelTurn` 的 inlineData 音频通过 `sig.audio` 发出（当前 UI 不用）、`send_audio_end()` |
+| `audio_capture.py` | `shared_pyaudio()` / `reset_shared_pyaudio()`（**全进程单例** PyAudio，活动流计数）、`list_devices()`（回环+输入，`loopback:`/`input:` key，默认回环带 ★）、`list_inputs()`（仅麦克风，默认输入带 ★）、`AudioCapture(device_key, queue, on_level, on_error, gate, fallback_kind)`（16k 单声道 s16 分块 100ms，`last_data_at` 心跳） |
+| `signals.py` | `AppSignals`：`source/target/status/info/error/level/latency/audio/turn_complete` |
+| `theme.py` | 调色板常量、`font_ui/font_mono`、`apply_theme(app)` 全局 QSS |
+| `ui_widgets.py` | 自绘控件 + 动效（参数对齐 Onkoku qtui/anim.py 与 widgets.py）：`Card / Btn(accent|standard|subtle|drop) / Bar / Dot / Badge / BrandMark / NavItem / Check / Segmented / AnimatedStack / SmoothScrollArea`。动画都走 `Property(float)` + `QPropertyAnimation`（16ms 级短过渡，可中途打断重定向）：Btn `hover_t` 160ms / `press_t` 90ms / `check_t` 160ms / `open_t` 160ms（箭头旋转 180°）/ `enabled_t` 160ms（可见时才动画，隐藏时直接落位）；NavItem `bar_height`/`select_progress` 300ms、`hover_progress` 200ms；Segmented `slider_pos` 160ms（胶囊在不等宽选项间插值滑动）；Check `check_t`/`hover_t` 160ms；Dot `pulse` 1600ms 循环（`set_pulse(bool)` 呼吸，最低 22% 透明度）；Bar 仍是 160ms 线性追赶。`AnimatedStack.slide_to(index)` 新页从 +88px 上滑归位 300ms OutCubic，`setCurrentIndex` 不带动画，`resizeEvent` 中止动画；`SmoothScrollArea` 滚轮 180ms OutCubic 推滚动条 |
+| `assets/` | `KOEVRA.png`（品牌图/窗口图标）、`app.ico`（由 logo 生成，多尺寸） |
+| `build.py` / `valo_translator.spec` / `installer/valo_translator.iss` | 打包三件套（spec 收集 sudachidict_core/sudachipy 数据、hiddenimports `_portaudiowpatch`、排除 tkinter/google 等） |
+| `README.md` | 面向用户的使用说明（已同步到 1.0.0） |
+
+## 5. 核心状态机（main_window.py）
+
+两个独立运行标志：
+
+- `self.running` — 字幕方向（外语→中文）
+- `self.voice_running` — 语音输入方向（中文→外语）
+
+方法：
+
+- `_start_sub()` / `_stop_sub()`：字幕方向。`_sess_sig` 为本次会话专用 `AppSignals` 桥；`_is_current()`（`self.sender() is self._sess_sig`）忽略旧会话迟到事件。停止时清 `buf`、`overlay`（外翻中窗口）、会话统计、延迟、电平（**不清中翻外窗口**）。
+- `_start_voice()` / `_stop_voice()`：语音输入方向。`_voice_sig` 桥同理；`voice_buf` 存「译文=外语 / 原文=中文」；停止时清 `voice_buf`、`overlay_v`（中翻外窗口）、03 页统计（**不清中翻外窗口之外的字幕窗口**）。
+- `_start()` / `_stop()`：主页一键——`_start` 先 `_ensure_key()` 再按需启动两个方向；`_stop` 调 `_stop_sub()` + `_stop_voice()`。
+- 状态：`_sub_state=(kind,text)`、`_voice_state=(kind,text)`；`_set_status` 写字幕方向（02 页 + 存状态），`_set_voice_status` 写语音方向（03 页 + 存状态），两者最后都调 `_apply_home_status()` 刷新主页状态行 + 侧栏状态点（双开时主页显示 `字幕状态 · 语音输入就绪`；只开语音时显示 `语音输入：…`；都停显示 `已停止/未开始`）。
+- `_set_running_ui()`：按两个标志分别禁用控件——Key 控件两方向任一运行就禁用；设备/场景/字幕刷新仅 `running` 时禁用；译成/麦克风控件（首页+03 页两套）仅 `voice_running` 时禁用；`btn_start` 仅双开时禁用，`btn_stop` 任一运行即启用。
+- `timer`（120ms `_tick`）：任一方向运行即启动，都停才 `stop()`。负责：断句 tick、电平回落、字幕采集心跳（4s 无数据/线程死 → `_restart_capture`，60s 内 >5 次报错）、语音麦克风心跳（`_restart_voice_capture`）、两方向会话统计。
+- 语音方向没有 `turnComplete` 依赖（翻译模型不回该事件）：只靠 `outputTranscription` / `inputTranscription` 流式文本。
+
+## 6. 页面与控件
+
+侧边栏 `NAV = [("01","实时翻译"),("02","外语→中文"),("03","中文→外语"),("04","字幕记录"),("05","设置")]`；stack 顺序同 NAV，常量 `PAGE_HISTORY=3`、`PAGE_SETTINGS=4`（`_goto_style` 用 `PAGE_SETTINGS`）。
+
+- **01 实时翻译**：一键开翻（`btn_start/btn_stop` + `status_dot/status_label/latency_label/state_tag`）；左卡「音频来源」（`scene_seg` 游戏/直播/视频 + `device_combo` + `btn_device_drop` + `btn_refresh` + 提示 + `device_note`）；右卡「语音输入」（`voice_lang_seg` + `voice_mic_combo` + `btn_voice_mic_drop` + `btn_voice_mic_refresh` + 提示 + `voice_mic_note`）；底部「音频电平」`level_bar/level_pct/level_caption`、「本次会话」`session_label/session_num`。
+- **02 外语→中文**：`btn_sub_start/btn_sub_stop`、`sub_dot/sub_label/sub_latency/sub_tag`；配置卡（同 03 页样式，可直接操作，与首页同步）：行序为「使用场景 `scene_seg2` → 音频来源 `device_combo2/btn_device_drop2/btn_refresh2` + 说明小字 `device_note2` → 输出位置 `sub_info_out`（「独立悬浮窗 · 中文字幕」）+ `btn_sub_style`（跳设置→字幕样式·外翻中）」；`device_note2` 与 03 页麦克风提示同款：回环时显示「字幕翻译会用这个音频来源采集电脑里播放的声音。」，选中麦克风输入时变 WARN 色「当前是麦克风输入：听不到电脑里播放的声音，请切回带 ★ 的 [电脑声音]。」；底部 `sub_level_*`、`sub_session_*`（与主页同步更新）。
+- **03 中文→外语**：`btn_voice_start/btn_voice_stop`、`v_dot/v_label/v_latency/v_tag`；配置卡：`voice_lang_seg2`、`voice_mic_combo2/btn_voice_mic_drop2/btn_voice_mic_refresh2`、`voice_mic_note2`、`voice_info_out`（「独立悬浮窗 · 外语文字」）+ `btn_voice_style`（跳设置→字幕样式·中翻外）；底部 `v_level_*`（麦克风电平，`_on_voice_level` 更新，`_tick` 回落）、`v_session_*`。**「最近输出」卡已删除**（`v_view` / `_update_voice_view()` 已移除），页面结构：启停卡 → 配置卡 → 音频电平 | 本次会话。
+- **04 字幕记录**：`_page_history()`；控制卡两行——第一行方向分段 `hist_dir_seg`（外翻中 / 中翻外，内存状态 `_hist_dir`） + 计数 `hist_count`（`外翻中 · 共 N 条 · 保留 X 天`）；第二行「保留天数」`hist_days_combo`（QComboBox，1/3/7/14/30 天）+ 箭头 `btn_hist_days_drop`（`_wire_drop(..., "histdays")`，同样吞点击、支持滚轮）+「确定」`btn_hist_days_apply`（`_apply_history_days()` 才写 `history_days`、清理、落盘），右侧 `btn_hist_export`（`_on_history_export()` → `QFileDialog` 导出当前方向：CSV utf-8-sig `时间,方向,译文,原文` / TXT；空记录不弹框；取消无副作用）、`btn_hist_refresh`、`btn_hist_clear`（只清当前方向，确认框写明方向）。列表 `hist_scroll / hist_body / hist_body_v`，`_refresh_history_view()` 重建（只取当前方向 `recs`，按天分组：今天/昨天/日期，新→旧，最多显示 `HISTORY_DISPLAY_LIMIT=300` 条，超出有提示；移除旧条目前 `setParent(None)` 再 `deleteLater()`，否则测试的 `findChildren` 会拿到待销毁旧条目）。每条 `_history_row()` = 时间 + 方向标签（外→中 蓝 / 中→外 绿）+ 译文（可选中复制）+ 原文。数据方法：`_history_load()`（启动读 `history.jsonl` + 清理过期）、`_history_prune(save)`、`_history_save()`（原子写）、`_record_history(dir,dst,src)`（追加内存 + 追加写文件；当前在 04 页时 400ms 合并刷新 `_hist_refresh_timer`）、`_hist_dir_of(rec)` / `_hist_label(dir)`、`_on_history_dir_changed(index)`、`_sync_hist_days_combo()`。记录来源：`SubtitleBuffer.on_final` → `_on_sub_line_final`（译文套术语替换后记录，原文取 `buf.src_tail()`）/ `_on_voice_line_final`（`voice_buf.src_tail()` 中文原话）。操作反馈写本页 `hist_msg`（`_hist_notify(msg, tip)`，**不要用 `_set_status`**，运行中用它会把字幕状态覆成 idle）；实时追加刷新 `_refresh_history_view(keep_scroll=True)` 保持滚动位置（`_restore_hist_scroll` 带 RuntimeError 保护），切方向/手动刷新/改天数回顶部；`_on_nav` 进 04 页先 `_sync_hist_days_combo()` 丢弃未点「确定」的下拉选择。
+- **05 设置**：可滚动长页（`_settings_scroll`，字幕样式板块 `_sec_style`），大标题分板块：API 密钥（`key_combo` 可编辑 + `btn_key_drop` + `btn_save_key` + `show_key`）、字幕样式（`style_seg` 外翻中/中翻外 + 4 滑块 `sl_font/sl_lines/sl_alpha/sl_width` 及对应值标签 `lab_font/lab_lines/lab_alpha/lab_width`、`chk_src`、`chk_furigana`、`btn_move/btn_preview/btn_clear`）、术语替换 `gloss_edit`、翻译提示词 `prompt_edit`、`btn_save`、使用帮助。样式方法：`_style(key=None)` 取当前方向样式、`_sync_style_seg()`、`_load_style_controls()` 回填控件（blockSignals）、`_on_style_target_changed(index)`、`_goto_style("sub"|"voice")`（切方向 + 跳到设置页并滚到 `_sec_style`）。
+
+**双控件同步**：`_voice_lang_segs`（首页+03 页两个 Segmented）、`_voice_mic_combos`（两个 QComboBox）、`_voice_mic_notes`；`_scene_segs`（首页+02 页两个 Segmented）、`_device_combos`（首页+02 页两个 QComboBox，`_update_device_note()` 同时更新首页 `device_note` 与 02 页 `device_note2`：首页回环文案仍是「当前在听这个输出设备的声音（回环采集）。」，02 页是「字幕翻译会用这个音频来源采集电脑里播放的声音。」）。改一处：`_sync_voice_lang()` / `_set_voice_mic_key(key)` / `_set_device_key(key)` / `_on_scene_changed()`（写配置 + 同步全部控件 + 刷新提示）。`_reload_devices()` 会填充所有设备 combo 和麦克风 combo。02/03 页底部「音频电平」「本次会话」卡由 `_level_card(tag)` / `_session_card()` 统一生成（返回 `(card, bar, pct, cap)` / `(card, label, num)`）。
+
+**下拉交互约定（五个 combo 都适用：`device_combo`、`device_combo2`、`voice_mic_combo`、`voice_mic_combo2`、`hist_days_combo`）**：
+- 框体本身不响应鼠标点击（`eventFilter` 吞掉 Press/Release/DblClick），只能点右侧箭头（`Btn(kind="drop")`）或滚轮（`_wheel_combo` 循环切换）。
+- `_wire_drop(combo, btn, kind)` 把 `combo.view()` 登记到 `_popup_map`；`_toggle_popup` 带 0.45s 防重开守卫（`_popup_seen`），解决“再按一次收不起来”；`_sync_popup_state` 每 100ms 轮询实际可见性同步箭头 `_open`。
+- 新加 combo 要：`installEventFilter(self)`、`_wire_drop(...)`、在 `eventFilter` 的 `combos` 映射里登记、在 `_wheel_combo` 处理其 kind（`histdays` 滚轮只改待选项，点「确定」才落盘）。
+
+## 7. 配置（config.json）
+
+```jsonc
+{
+  "api_key": "...",                 // 当前生效 key（与 api_keys[key_index] 同步）
+  "api_keys": [{"name": "AI Studio", "key": "..."}],
+  "key_index": 0,
+  "model": "gemini-4-live-translate",
+  "target_lang": "zh-CN",
+  "scenario": "game",               // game / live / video
+  "device_key": "loopback:...",     // 字幕音频来源
+  "voice_target": "ja-JP",          // 语音输入译成：ja-JP / en-US / ko-KR
+  "voice_mic_key": "input:...",     // 语音输入麦克风（空 = 默认输入）
+  "prompts": {"game": "...", "live": "...", "video": "..."},
+  "voice_prompts": {"ja-JP": "...", "en-US": "...", "ko-KR": "..."},
+  "system_prompt": "...",           // = prompts[scenario]
+  "glossary": "原文=译文\n...",
+  "styles": {                       // 两路字幕样式各一套（外翻中 sub / 中翻外 voice）
+    "sub":   {"font_size": 14, "max_lines": 5, "bg_opacity": 55, "overlay_width": 480, "show_source": true, "furigana": true},
+    "voice": {"font_size": 14, "max_lines": 5, "bg_opacity": 55, "overlay_width": 480, "show_source": true, "furigana": true}
+  },
+  "style_target": "sub",            // 设置页字幕样式当前调整的方向：sub / voice
+  "history_days": 7,                // 字幕记录保留最近多少天（默认 7，04 页可选 1/3/7/14/30）
+  "font_size": 14, "max_lines": 5, "bg_opacity": 55, "overlay_width": 480,   // 旧版平铺键，保存时自动镜像 styles.sub
+  "show_source": true, "furigana": true,
+  "overlay_x": null, "overlay_y": null,               // 外翻中悬浮窗位置
+  "voice_overlay_x": null, "voice_overlay_y": null     // 中翻外悬浮窗位置（独立窗口）
+}
+```
+
+- `load_config()` 会归一化：旧 `api_key` 迁移成 `api_keys`；`prompts` 缺失/写死「（日语、英语或韩语）」的旧默认自动升级为「（自动识别语种，不限语言）」；`voice_prompts` 里旧版“直接说出译文 / say the translation directly”的口播提示词自动换文本版；`source_lang` 已废弃（不再使用）。**样式迁移**：旧配置没有 `styles` 时，把顶层 `font_size/max_lines/bg_opacity/overlay_width/show_source/furigana` 同时作为 `styles.sub` 和 `styles.voice` 的初始值；`styles` 缺项/越界由 `_norm_style()` 补齐收敛；`save_config()` 写盘前把 `styles.sub` 镜像回顶层旧键（兼容旧版读取）。
+- 源码版当前 `device_key` 是 `loopback:H27T6 -2 (HD Audio Driver for Display Audio) [Loopback]`、`voice_mic_key` 是 `input:麦克风 (DroidCam Audio)`（测试时耳机没连、默认设备变了被写回，属正常状态，用户可自行切回 EDIFIER）。
+- API Key 明文存 `config.json`；不要外发该文件。
+- **字幕记录文件**：`<数据目录>\history.jsonl`（源码版=项目目录，安装版=`%LOCALAPPDATA%\KOEVRA`），每行一条 `{"ts": 1798..., "dir": "sub"|"voice", "dst": "译文", "src": "原文"}`；启动时 `_history_load()` 读入并按 `history_days` 清理过期记录；`load_config()` 把 `history_days` 收敛到 1–90（非法值回 7）。清空记录只清这个文件，不动 `config.json`。
+
+## 8. 已完成的功能（按时间）
+
+- Key 可切换列表（`api_keys` + 下拉 + 保存 + 显示明文）；音频来源下拉箭头/滚轮/刷新；Onkoku 风格 UI（侧边栏+卡片、自绘控件、`theme.py`/`ui_widgets.py`）
+- 设置页合并 + 大标题板块
+- 假名注音（`furigana.py` + overlay ruby 排版）+ 独立开关；停止即清空字幕
+- 自动识别语种（不传 `languageCodes`；`languageAuto:true` 会 1007 报错）
+- 使用场景提示词（游戏/直播/视频，`prompts`）
+- 网络往返延迟（WebSocket ping，主页/02/03 页）
+- 采集自愈（心跳重启）、每会话独立信号桥、运行日志 `valo.log`
+- 中文→外语语音输入（第一版）：文本显示、不播音；首页右卡 + 03 页双份控件同步
+- 02/03 独立页面独立启停；主页一键不变
+- 02/03 页统一骨架：配置卡可直接操作（02 音频来源/使用场景与首页双向同步；03 译成/麦克风）+ 底部「音频电平 | 本次会话」（03 新增麦克风电平表 `v_level_*`）；03 的会话计数从「最近输出」移到独立「本次会话」卡
+- 02 配置卡行序调整为 使用场景 → 音频来源 → 输出位置；02/03 的输出位置行加「调整字幕样式」按钮（`_goto_style` 跳到设置页字幕样式板块并自动切到对应方向）
+- 字幕样式按方向分开：设置页「字幕样式」加 外翻中/中翻外 切换（`styles.sub` / `styles.voice` 各存 字号/行数/透明度/宽度/显示原文/假名），overlay 按区块方向分别取字号与原文开关；预览按所选方向显示对应示例（`PREVIEW` / `PREVIEW_VOICE`）
+- 02 页音频来源下方加提示小字 `device_note2`（与 03 页麦克风提示同款，输入设备时橙色警告）；03 页砍掉「最近输出」；新增 04 页「字幕记录」（最近 7 天默认，按天分组，落盘 `history.jsonl`），设置页顺延为 05
+- 04 页外翻中/中翻外分开查看（分段切换 + 各自计数/空态/清空）；保留天数改为下拉框 + 「确定」键才生效；新增导出（CSV utf-8-sig / TXT，导出当前方向全部记录）
+- 修 bug：运行中导出/清空/改天数/切样式方向/刷新麦克风/保存设置不再把字幕状态与侧栏 LIVE 打回 idle；历史页实时追加保持滚动位置；未确认的保留天数在切页后自动复位；导出反馈缩短为一行小字（完整路径进 tooltip），避免撑宽控制条
+- 动效（参考 Onkoku）：侧栏切页上滑进场 300ms、导航项选中条/底色/文字 300ms + 悬停 200ms、分段胶囊 160ms 滑动、按钮悬停/按下/勾选/展开箭头/禁用过渡、复选框勾选过渡、连接中/已连接的三个状态点呼吸闪烁、设置页与字幕记录页滚轮平滑滚动
+- 两路字幕拆成两个独立悬浮窗（`overlay` 外翻中 / `overlay_v` 中翻外）：各自宽度/透明度/字号/原文开关/位置，拖动互不影响（各记 `overlay_x/y`、`voice_overlay_x/y`）；「移动字幕」只作用于当前样式方向；修掉锁定后「按住这里拖动字幕框」提示残留在屏幕上的老问题
+- 中翻外译成日语时译文汉字上方也标假名注音（`vdst_ruby` 块，跟随 voice 样式的 `furigana` 开关；设置页中翻外方向不再禁用假名开关）
+- 悬浮窗待命提示：`_start_sub/_start_voice` 时给对应窗口 `set_placeholder("待命")`，第一句字幕出来自动替换；`_stop_*`、`_clear`、状态/错误回调里清空（`set_placeholder("")`）
+- 品牌更名 KOEVRA + logo（`assets/KOEVRA.png`、`app.ico`）
+- 安装包（PyInstaller onedir + Inno Setup 6，中文安装界面，`%LOCALAPPDATA%` 安装，卸载询问保留配置）
+
+## 9. 已知限制 / 可继续做
+
+- 语音输入方向目前**只显示文字**，不合成语音、不写虚拟麦克风（之前做过播放/热键/按住说话版本，被用户要求砍掉，相关 `hotkey.py`/`voice_out.py` 已删）。
+- 语音输入**麦克风常开**（无按住说话/热键），与游戏语音可能抢麦。
+- 术语替换（`glossary`）只作用于字幕方向（`_refresh_overlay` 里对 `buf` 生效），语音方向未套用。
+- 中翻外假名注音只作用于**译成日语**时的译文汉字（`voice_target == "ja-JP"`）；译成英语/韩语不标；中文原话小字（`vsrc`）是中文，不注音。设置页「汉字上方标假名」两个方向都可开，各存各的 `furigana`。
+- 02 页「输出位置」的文案仍是只读说明（旁边的「调整字幕样式」按钮可跳到设置）；02/03 页结构：启停卡 → 配置卡（可直接改）→ 音频电平 | 本次会话（03 页的「最近输出」已砍掉，记录统一在 04 页看）。
+- **状态提示约定**：普通操作提示（04 页操作、样式方向切换、刷新设备、设置页保存、弹窗空列表等）统一走 `_notify_idle(text)`——只在字幕方向没在跑时才写 02 页状态行，运行中只记日志；直接 `_set_status("idle", ...)` 会把「已连接 · 正在翻译」与侧栏 `LIVE` 覆盖成 idle。
+- 字幕记录只记**已收尾**的句子（半句/被停止清掉的不记）；页面最多渲染当前方向最近 300 条（全部仍保存在 `history.jsonl`）；超过保留天数的记录在加载/刷新/点「确定」改天数时自动清理，按方向清空后不可恢复（清空不影响另一方向）。导出的是当前方向在保留期内的全部记录（不受 300 条显示上限限制），按时间从旧到新。
+- 两路字幕已是两个独立悬浮窗（位置/宽度/透明度/字号各自独立）；「移动字幕」只解锁当前样式方向（外翻中 / 中翻外）的窗口，切方向会自动锁回；`_end_preview` / `_clear` 同时清两个窗口的预览。
+- 设置页序号已是 04；`_page_settings` 里若还有写死“02”的文案注意排查。
+- `requirements.txt` 里 `google-genai` 实际未使用（可删）；`requirements` 里也无 pyinstaller（仅打包需要）。
+- 语音输入方向 `gemini_live.py` 仍保留 `voice_mode` 的音频解析（`sig.audio`/`turn_complete`/`send_audio_end`），当前 UI 未接，留着以后做语音输出可用。
+- 静默安装/覆盖安装流程未自动化验证（沙箱限制）。
+- 代理环境下延迟常年 300–900ms（用户走阿姆斯特丹代理），延迟颜色阈值（150/350ms）偏严格，可按需调。
+
+## 10. 测试与调试注意（踩坑记录）
+
+- **动效约定（对齐 Onkoku）**：页面切换只做位移不做透明度淡入（自绘控件套 `QGraphicsOpacityEffect` 会整页栅格化、文字发虚）；动画属性用 `Property(float)`，隐藏控件（`not isVisible()`）时直接落位不启动动画（避免初始化/后台页出现半截状态）；测试/截图若断言视觉状态需等动画结束（导航 300ms、胶囊 160ms，截图脚本一般等 500ms）；`main_window` 切页走 `self.stack.slide_to(index)`，测试里 `stack.setCurrentIndex(...)` 不带动画。
+- **不要用 `QTest.qWait` 等长时后台线程**：`qWait` 会饿死客户端线程导致连接迟迟不 ready；联调要用 `QTimer.singleShot` + `app.exec()`。
+- 测试脚本里点「开始翻译」会把当前 combo 选择写回 `config.json`（`_save_controls`）；测试 `SubtitleBuffer.on_final` / 04 页会写 `history.jsonl`、点「确定」改 `history_days` 会写 `config.json`、导出会弹 `QFileDialog`（测试里把 `QFileDialog.getSaveFileName` 换成桩函数返回临时路径）——测试前备份 `config.json` / `history.jsonl`，测完还原；最后删除 `valo.log`、`__pycache__`、临时目录 `_t`。
+- 多线程音频必须用 `audio_capture.shared_pyaudio()`，不能各自 `pyaudio.PyAudio()` + `terminate()`（会互相杀流导致进程崩溃）；`reset_shared_pyaudio()` 只在无活动流时重建（刷新设备用）。
+- 翻译模型会持续回传静音音频块（语音输出模式），判断“说完”要忽略全 0 块——现在文本模式已不依赖音频。
+- `gemini-4-live-translate` 单连接 13 分钟长跑稳定，未收到 goAway；断线用 `sessionResumption` handle 可续接（已单独验证）。
+- 后台 `build.py` 会被会话压缩打断产生坏安装包（见第 3 节）。
+- 用户运行中的实例会占用 `valo.log`，删不掉时跳过即可。
+- 源码版与安装版数据目录不同：`%LOCALAPPDATA%\KOEVRA\config.json`（安装版）vs 项目目录 `config.json`（源码版）。
+
+## 11. 关键命令
+
+```bash
+PY="/c/Users/r6952/AppData/Local/Programs/Python/Python313/python.exe"
+"$PY" -m py_compile *.py                    # 编译检查
+"$PY" build.py                               # 打包（前台等完）
+./dist/KOEVRA/KOEVRA.exe --selftest          # 打包版自检
+"$PY" app.py                                 # 源码运行
+```
+
+测试素材可用 `edge-tts`（`python -m edge_tts --voice zh-CN-XiaoxiaoNeural --text "..." --write-media x.mp3`）+ `ffmpeg -i x.mp3 -ac 1 -ar 16000 -f s16le x.pcm` 生成，直接 `win.voice_q.put(...)` 喂给语音方向；字幕方向用 `winsound.PlaySound(x.wav, SND_ASYNC)` 播到回环设备。

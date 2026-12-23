@@ -1,0 +1,7 @@
+PySide6>=6.6
+PyAudioWPatch>=0.2.12
+google-genai>=1.0
+websockets>=13.0
+numpy>=1.26
+sudachipy>=0.6
+sudachidict_core>=20230101
