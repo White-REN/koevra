@@ -40,7 +40,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 
 **打包踩过的坑（务必注意）**：
 
-1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.0.0 = 97,695,731 字节）和日志里的 `Successful compile`。
+1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.0.0 = 97,695,513 字节）和日志里的 `Successful compile`。
 2. 校验安装包完整性：文件末尾附近应能找到 `Inno Setup Setup Data` 标识（`data.rfind(...)` 在 size-1.5MB 左右，> 0 即完整）。
 3. 沙箱**禁止**运行安装包做静默安装测试（`/VERYSILENT` 会被安全策略拦截），只能靠 ISCC 成功 + 结构检查 + 打包版 `--selftest`；最终“双击下一步装完启动”需要用户确认。
 4. `build.py` 清理 `build/` 和 `dist/KOEVRA`，不会自动删旧安装包——打完手动删上一版 `installer/output/KOEVRA-*.exe`。
