@@ -11,6 +11,79 @@ TARGET_RATE = 16000
 CHUNK_SAMPLES = 1600  # 100ms @ 16kHz
 GATE_HOLD_SEC = 0.30  # 低于阈值后仍放行的时间，避免把句尾轻声切掉
 
+# 游戏模式专属音频来源：进程级回环，只抓无畏契约游戏内语音进程（RiotClientServices.exe），
+# 不需要虚拟声卡、不改游戏/系统输出，枪声/脚步/音乐完全不会进来。
+GAME_VOICE_KEY = "gamevoice:riot"
+GAME_VOICE_LABEL = "[游戏语音] 仅队友麦"
+GAME_VOICE_PROCESS = "RiotClientServices.exe"
+
+
+def find_process_ids(exe_name):
+    """按进程名（不区分大小写）返回 PID 列表（ctypes Toolhelp32，不依赖 psutil）。"""
+    if not exe_name:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        invalid = wintypes.HANDLE(-1).value
+        if not snap or snap == invalid or snap == -1:
+            return []
+        target = exe_name.lower()
+        pids = []
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(pe))
+            while ok:
+                if pe.szExeFile.lower() == target:
+                    pids.append(int(pe.th32ProcessID))
+                ok = k32.Process32NextW(snap, ctypes.byref(pe))
+        finally:
+            k32.CloseHandle(snap)
+        return pids
+    except Exception:
+        return []
+
+
+def game_voice_component_available():
+    """进程级捕获组件（capture-system-or-process-audio，MIT/Apache-2.0）是否可用。"""
+    try:
+        import capture_system_or_process_audio  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def game_voice_available():
+    """游戏语音进程是否在运行（进程级捕获组件也要在）。"""
+    return game_voice_component_available() and bool(find_process_ids(GAME_VOICE_PROCESS))
+
 
 def _level_percent(x):
     """把浮点采样（-1~1）换算成 0~100 的电平百分比（-60dB~0dB 线性映射）。"""
@@ -85,8 +158,9 @@ def _stream_closed():
         _active_streams = max(0, _active_streams - 1)
 
 
-def list_devices():
-    """列出所有 WASAPI 回环设备（电脑声音）和输入设备（麦克风/虚拟线路）。"""
+def list_devices(include_game_voice=False):
+    """列出所有 WASAPI 回环设备（电脑声音）和输入设备（麦克风/虚拟线路）。
+    include_game_voice=True（游戏场景）时在最前面加一个「游戏语音 · 仅队友麦」进程级来源。"""
     p = shared_pyaudio()
     devices = []
     if True:
@@ -123,6 +197,15 @@ def list_devices():
     # 回环设备排前面，默认回环（带★）最前
     devices.sort(key=lambda x: (0 if x["key"].startswith("loopback:") else 1,
                                 0 if x["label"].startswith("★") else 1))
+    if include_game_voice:
+        devices.insert(0, {
+            "key": GAME_VOICE_KEY,
+            "label": GAME_VOICE_LABEL,
+            "name": GAME_VOICE_PROCESS,
+            "index": -1,
+            "rate": TARGET_RATE,
+            "channels": 1,
+        })
     return devices
 
 
@@ -312,3 +395,115 @@ class AudioCapture(threading.Thread):
                 pass
             if opened:
                 _stream_closed()
+
+
+class GameVoiceCapture(threading.Thread):
+    """进程级回环采集：只抓 RiotClientServices.exe（无畏契约游戏内语音）的输出。
+
+    接口与 AudioCapture 对齐（start/stop/on_level/on_error/gate/mute_below/last_data_at），
+    内部用开源组件 capture-system-or-process-audio（Windows WASAPI Application Loopback）：
+    - 不改系统/游戏音频输出，不需要虚拟声卡，队友语音照常从耳机播放
+    - 只收该进程的声音，枪声、脚步、音乐不会混进来
+    - 统一转换为 16k 单声道 s16 100ms 分块入队，可复用噪声门限
+    """
+
+    def __init__(self, out_queue, on_level=None, on_error=None, gate=None,
+                 mute_below=0.0, process_name=GAME_VOICE_PROCESS):
+        super().__init__(daemon=True)
+        self.q = out_queue
+        self.on_level = on_level
+        self.on_error = on_error
+        self.gate = gate
+        self.process_name = process_name or GAME_VOICE_PROCESS
+        self.device_name = self.process_name
+        self._noise_gate = _NoiseGate(mute_below)
+        self._stop = threading.Event()
+        self.last_data_at = 0.0
+
+    @property
+    def mute_below(self):
+        return self._noise_gate.threshold
+
+    @mute_below.setter
+    def mute_below(self, value):
+        try:
+            v = float(value or 0)
+        except (TypeError, ValueError):
+            v = 0.0
+        self._noise_gate.threshold = max(0.0, min(100.0, v))
+
+    def stop(self):
+        self._stop.set()
+
+    def _put_pcm(self, pcm):
+        try:
+            self.q.put_nowait(pcm)
+        except queue.Full:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.q.put_nowait(pcm)
+            except queue.Full:
+                pass
+
+    def run(self):
+        try:
+            import capture_system_or_process_audio as cspa
+        except Exception as e:  # noqa: BLE001
+            if self.on_error:
+                self.on_error(f"缺少进程音频捕获组件：{e}")
+            return
+        pids = find_process_ids(self.process_name)
+        if not pids:
+            if self.on_error:
+                self.on_error(f"未找到游戏语音进程 {self.process_name}，请先启动游戏")
+            return
+        stream_cm = None
+        try:
+            target = cspa.process(pids[0])
+            stream_cm = cspa.capture(target, silence_on_idle=True)
+            stream = stream_cm.__enter__()
+            resampler = None
+            pending = np.zeros(0, dtype=np.float32)
+            last_level = 0.0
+            while not self._stop.is_set():
+                out = stream.read(frames=4800, timeout_ms=100)
+                self.last_data_at = time.time()
+                if not out.frames:
+                    continue
+                for block in out.blocks:
+                    arr = block.to_numpy()
+                    x = np.asarray(arr, dtype=np.float32)
+                    if x.ndim == 2:
+                        x = x.mean(axis=1)
+                    else:
+                        x = x.reshape(-1)
+                    if self.on_level is not None:
+                        now = time.time()
+                        if now - last_level > 0.08:
+                            last_level = now
+                            self.on_level(int(_level_percent(x)))
+                    if resampler is None:
+                        resampler = _Resampler(int(block.rate) or 48000)
+                    y = resampler.process(x)
+                    if y.size:
+                        pending = np.concatenate((pending, y))
+                        while pending.size >= CHUNK_SAMPLES:
+                            chunk = pending[:CHUNK_SAMPLES]
+                            pending = pending[CHUNK_SAMPLES:]
+                            chunk = self._noise_gate.apply(chunk)
+                            pcm = np.clip(chunk * 32767.0, -32768, 32767).astype("<i2").tobytes()
+                            if self.gate is not None and not self.gate():
+                                continue
+                            self._put_pcm(pcm)
+        except Exception as e:  # noqa: BLE001
+            if not self._stop.is_set() and self.on_error:
+                self.on_error(str(e))
+        finally:
+            if stream_cm is not None:
+                try:
+                    stream_cm.__exit__(None, None, None)
+                except Exception:
+                    pass

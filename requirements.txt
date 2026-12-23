@@ -5,3 +5,4 @@ websockets>=13.0
 numpy>=1.26
 sudachipy>=0.6
 sudachidict_core>=20230101
+capture-system-or-process-audio>=1.4.2
