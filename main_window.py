@@ -2304,10 +2304,8 @@ class MainWindow(QMainWindow):
         self._sess_sig = None
         self._session_t0 = None
         log.info("subtitle stop")
-        # 停止字幕方向：清空字幕与会话统计（语音输入方向的内容保留）
-        self.buf.reset()
-        self.overlay.set_content([], "", "")
-        self.overlay.set_placeholder("")
+        # 停止字幕方向：清空两路悬浮窗上的字幕（另一路若仍在运行，新语音到来会重新显示）
+        self._clear_overlay_displays(placeholders=False, keep_totals=("voice",))
         self.session_label.setText("已翻译 0 句 · 00:00")
         self.session_num.setText("00")
         self.sub_session_label.setText("已翻译 0 句 · 00:00")
@@ -2357,9 +2355,8 @@ class MainWindow(QMainWindow):
         self._stop_voice_session()
         self._voice_t0 = None
         log.info("voice stop")
-        self.voice_buf.reset()
-        self.overlay_v.set_content([], "", "")
-        self.overlay_v.set_placeholder("")
+        # 停止语音输入方向：清空两路悬浮窗上的字幕（字幕方向若仍在运行，新字幕到来会重新显示）
+        self._clear_overlay_displays(placeholders=False, keep_totals=("sub",))
         self.v_latency.setVisible(False)
         self.v_latency.setText("")
         self.v_session_label.setText("已翻译 0 句 · 00:00")
@@ -2390,16 +2387,31 @@ class MainWindow(QMainWindow):
         self._stop_voice()
         self._set_running_ui()
 
-    def _clear(self):
+    def _clear_overlay_displays(self, placeholders=False, keep_totals=()):
+        """清空两路悬浮窗的字幕内容与缓冲。
+
+        placeholders=True（设置页「清空」）：正在运行的方向显示「待命」；
+        placeholders=False（停止按钮）：两窗都收起隐藏，避免另一路旧字幕留在屏幕上。
+        keep_totals：要保留会话句数统计的方向（停止某一路时另一路仍在运行，不清它的计数）。
+        """
+        sub_total = self.buf.total_dst if "sub" in keep_totals else None
+        voice_total = self.voice_buf.total_dst if "voice" in keep_totals else None
         self.buf.reset()
         self.voice_buf.reset()
+        if sub_total is not None:
+            self.buf.total_dst = sub_total
+        if voice_total is not None:
+            self.voice_buf.total_dst = voice_total
         for ov in (self.overlay, self.overlay_v):
             ov.set_content([], "", "")
             ov.set_preview(None)
         self._preview_overlay = None
+        self.overlay.set_placeholder("待命" if (placeholders and self.running) else "")
+        self.overlay_v.set_placeholder("待命" if (placeholders and self.voice_running) else "")
+
+    def _clear(self):
         # 正在翻译的方向清空后退回「待命」；已停止的方向保持隐藏
-        self.overlay.set_placeholder("待命" if self.running else "")
-        self.overlay_v.set_placeholder("待命" if self.voice_running else "")
+        self._clear_overlay_displays(placeholders=True)
 
     def _preview(self):
         if self._previewing:
@@ -2530,10 +2542,14 @@ class MainWindow(QMainWindow):
                 lab.setText("—")
                 lab.setStyleSheet(f"color: {TEXT_3};")
         elif s == "error":
+            self.buf.reset()
+            self.overlay.set_content([], "", "")
             self.overlay.set_placeholder("")
             self._set_status("error", "连接失败")
         elif s == "stopped":
             if self.running:
+                self.buf.reset()
+                self.overlay.set_content([], "", "")
                 self.overlay.set_placeholder("")
                 self._set_status("idle", "已停止")
 
@@ -2552,6 +2568,8 @@ class MainWindow(QMainWindow):
         if not self._is_current():
             return
         log.warning("error: %s", msg)
+        self.buf.reset()
+        self.overlay.set_content([], "", "")
         self.overlay.set_placeholder("")
         self._set_status("error", msg[:60])
         self.sub_label.setToolTip(msg)
@@ -2852,10 +2870,14 @@ class MainWindow(QMainWindow):
             self.v_latency.setText("—")
             self.v_latency.setStyleSheet(f"color: {TEXT_3};")
         elif s == "error":
+            self.voice_buf.reset()
+            self.overlay_v.set_content([], "", "")
             self.overlay_v.set_placeholder("")
             self._set_voice_status("error", "连接失败")
         elif s == "stopped":
             if self.voice_running:
+                self.voice_buf.reset()
+                self.overlay_v.set_content([], "", "")
                 self.overlay_v.set_placeholder("")
                 self._set_voice_status("idle", "已停止")
 
@@ -2897,6 +2919,8 @@ class MainWindow(QMainWindow):
         if not self._voice_is_current():
             return
         log.warning("voice error: %s", msg)
+        self.voice_buf.reset()
+        self.overlay_v.set_content([], "", "")
         self.overlay_v.set_placeholder("")
         self._set_voice_status("error", msg[:60])
         self.v_label.setToolTip(msg)

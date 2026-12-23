@@ -73,8 +73,8 @@ python build.py --app-only   # 只出 dist/KOEVRA
 
 方法：
 
-- `_start_sub()` / `_stop_sub()`：字幕方向。`_sess_sig` 为本次会话专用 `AppSignals` 桥；`_is_current()`（`self.sender() is self._sess_sig`）忽略旧会话迟到事件。停止时清 `buf`、`overlay`（外翻中窗口）、会话统计、延迟、电平（**不清中翻外窗口**）。
-- `_start_voice()` / `_stop_voice()`：语音输入方向。`_voice_sig` 桥同理；`voice_buf` 存「译文=外语 / 原文=中文」；停止时清 `voice_buf`、`overlay_v`（中翻外窗口）、03 页统计（**不清中翻外窗口之外的字幕窗口**）。
+- `_start_sub()` / `_stop_sub()`：字幕方向。`_sess_sig` 为本次会话专用 `AppSignals` 桥；`_is_current()`（`self.sender() is self._sess_sig`）忽略旧会话迟到事件。停止时调 `_clear_overlay_displays(placeholders=False, keep_totals=("voice",))`：**两路悬浮窗上的旧字幕一起清空隐藏**（`overlay_v` 里的旧字幕不再残留），`voice_buf` 的显示内容清空但保留 `total_dst` 会话计数，语音方向会话本身继续运行；随后清会话统计、延迟、电平。
+- `_start_voice()` / `_stop_voice()`：语音输入方向。`_voice_sig` 桥同理；`voice_buf` 存「译文=外语 / 原文=中文」；停止时调 `_clear_overlay_displays(placeholders=False, keep_totals=("sub",))`：两窗旧字幕一起清空隐藏，`buf` 保留 `total_dst` 计数，字幕方向会话继续运行；随后清 03 页统计。
 - `_start()` / `_stop()`：主页一键——`_start` 先 `_ensure_key()` 再按需启动两个方向；`_stop` 调 `_stop_sub()` + `_stop_voice()`。
 - 状态：`_sub_state=(kind,text)`、`_voice_state=(kind,text)`；`_set_status` 写字幕方向（02 页 + 存状态），`_set_voice_status` 写语音方向（03 页 + 存状态），两者最后都调 `_apply_home_status()` 刷新主页状态行 + 侧栏状态点（双开时主页显示 `字幕状态 · 语音输入就绪`；只开语音时显示 `语音输入：…`；都停显示 `已停止/未开始`）。
 - `_set_running_ui()`：按两个标志分别禁用控件——Key 控件两方向任一运行就禁用；设备/场景/字幕刷新仅 `running` 时禁用；译成/麦克风控件（首页+03 页两套）仅 `voice_running` 时禁用；`btn_start` 仅双开时禁用，`btn_stop` 任一运行即启用。
@@ -140,6 +140,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - Key 可切换列表（`api_keys` + 下拉 + 保存 + 显示明文）；音频来源下拉箭头/滚轮/刷新；Onkoku 风格 UI（侧边栏+卡片、自绘控件、`theme.py`/`ui_widgets.py`）
 - 设置页合并 + 大标题板块
 - 假名注音（`furigana.py` + overlay ruby 排版）+ 独立开关；停止即清空字幕
+- 停止任一路时两路悬浮窗上的旧字幕一起收起（另一路会话/计数不受影响，新字幕到来会重新显示）；客户端 error / stopped 回调也会清掉该路旧字幕，不再残留
 - 自动识别语种（不传 `languageCodes`；`languageAuto:true` 会 1007 报错）
 - 使用场景提示词（游戏/直播/视频，`prompts`）
 - 网络往返延迟（WebSocket ping，主页/02/03 页）
@@ -156,6 +157,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - 两路字幕拆成两个独立悬浮窗（`overlay` 外翻中 / `overlay_v` 中翻外）：各自宽度/透明度/字号/原文开关/位置，拖动互不影响（各记 `overlay_x/y`、`voice_overlay_x/y`）；「移动字幕」只作用于当前样式方向；修掉锁定后「按住这里拖动字幕框」提示残留在屏幕上的老问题
 - 中翻外译成日语时译文汉字上方也标假名注音（`vdst_ruby` 块，跟随 voice 样式的 `furigana` 开关；设置页中翻外方向不再禁用假名开关）
 - 02/03 页收音阈值：电平卡内加滑块（0–80%，最左「关闭」）+ 黄色刻度标记；低于阈值的音频块在 `AudioCapture` 里替换为等长静音（`_NoiseGate`，0.3s hangover 防切句尾），两路阈值独立保存、运行中拖动立即生效；电平说明低于阈值时显示「低于阈值 · 已忽略」
+- 悬浮窗清空/停止辅助：`_clear_overlay_displays(placeholders=False, keep_totals=())` 清两路 `buf/voice_buf`（`keep_totals` 指定的方向保留 `total_dst`）、清内容和预览并隐藏两窗；`_clear()` 调它时传 `placeholders=True`（运行中的方向回到「待命」），`_stop_*` 传 `placeholders=False`（两窗直接收起）。
 - 悬浮窗待命提示：`_start_sub/_start_voice` 时给对应窗口 `set_placeholder("待命")`，第一句字幕出来自动替换；`_stop_*`、状态/错误回调里清空（`set_placeholder("")`）；`_clear()` 清掉两路缓冲/内容/预览后，按运行标志把正在翻译的方向重新设为 `set_placeholder("待命")`（`self.running` → `overlay`，`self.voice_running` → `overlay_v`），已停止的方向传 `""` 保持隐藏
 - 发布前 debug 修复：托盘「显示/隐藏字幕」再显示时把待命窗口也考虑进去（`_items or _placeholder or not locked`）；字幕记录页改为首次进入 04 页时才建列表（`_load_to_ui` 不再预渲染，启动更快、`_history_dirty` 初始 True 进页即刷新）
 - 品牌更名 KOEVRA + logo（`assets/KOEVRA.png`、`app.ico`）
