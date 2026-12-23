@@ -2,6 +2,10 @@
 
 实时语音字幕：把听到的语音实时翻成中文字幕（日语 / 英语 / 韩语等语种自动识别，无需切换），以半透明悬浮窗叠在屏幕最上层，鼠标可穿透。游戏报点、直播、视频都能用。
 
+![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
+
+![主界面](docs/preview-main.png)
+
 - 引擎：Gemini Live API `gemini-4-live-translate`（自带 API Key，免费层即可跑）
 - 语种自动识别：日语、英语、韩语……说什么都行，同一场里换人换语言也不用改设置
 - 使用场景可切：**游戏**（VALORANT 报点术语）/ **直播**（口语自然）/ **视频**（完整易读字幕），三种场景各自一套提示词、互不覆盖
