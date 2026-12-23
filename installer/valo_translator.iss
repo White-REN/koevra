@@ -11,7 +11,7 @@
 
 #define AppName        "KOEVRA"
 #ifndef AppVersion
-  #define AppVersion   "1.1.0"
+  #define AppVersion   "1.2.0"
 #endif
 #define AppPublisher   "REN"
 #define AppExeName     "KOEVRA.exe"
