@@ -161,6 +161,7 @@ DEFAULTS = {
     "voice_prompts": {},       # 各目标语言的翻译提示词
     "sub_threshold": 0,        # 字幕方向收音阈值（电平百分比 0-80，0=关闭；低于阈值不送去翻译）
     "voice_threshold": 0,      # 语音输入方向麦克风阈值（电平百分比 0-80，0=关闭）
+    "team_monitor_volume": 80,  # 队麦模式：把虚拟设备里的队友原声回放到耳机的音量（0-100，0=不回放）
     "history_days": 7,         # 字幕记录保留最近多少天（默认 7 天，可在 04 页改）
 }
 
@@ -268,6 +269,13 @@ def load_config():
         except (TypeError, ValueError):
             v = 0
         cfg[k] = max(0, min(80, v))
+
+    # 队麦监听音量：0-100，0 = 不回放
+    try:
+        mv = int(cfg.get("team_monitor_volume", 80))
+    except (TypeError, ValueError):
+        mv = 80
+    cfg["team_monitor_volume"] = max(0, min(100, mv))
 
     # 字幕记录保留天数（默认 7 天）
     try:

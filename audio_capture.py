@@ -11,6 +11,37 @@ TARGET_RATE = 16000
 CHUNK_SAMPLES = 1600  # 100ms @ 16kHz
 GATE_HOLD_SEC = 0.30  # 低于阈值后仍放行的时间，避免把句尾轻声切掉
 
+# 虚拟输出设备（渲染端点）名字里的特征：它们可以充当「队麦专用输出」——
+# 游戏把「语音聊天 → 输出设备」设为它，KOEVRA 只抓这个端点的回环，同时在耳机里回放。
+TEAM_VOICE_PATTERNS = (
+    "steam streaming speakers",
+    "cable input",              # VB-Audio Virtual Cable
+    "voicemeeter input",        # VoiceMeeter
+    "voicemeeter aux input",
+    "voicemeeter vaio3 input",
+    "voicemeeter vaio",
+    "virtual audio cable",      # Virtual Audio Cable / 其它同类驱动
+)
+
+
+def base_device_name(name):
+    """去掉回环设备名结尾的 ' [Loopback]'。"""
+    return (name or "").replace(" [Loopback]", "").strip()
+
+
+def is_team_voice_device_name(name):
+    """是否是可用于「队麦分流」的虚拟输出设备（Steam Streaming Speakers / CABLE Input / VoiceMeeter 等）。"""
+    low = base_device_name(name).lower()
+    return any(p in low for p in TEAM_VOICE_PATTERNS)
+
+
+def is_team_voice_key(key):
+    """音频来源 key 是否指向队麦虚拟设备（只认 loopback: 开头）。"""
+    if not (key or "").startswith("loopback:"):
+        return False
+    return is_team_voice_device_name(key.partition(":")[2])
+
+
 def _level_percent(x):
     """把浮点采样（-1~1）换算成 0~100 的电平百分比（-60dB~0dB 线性映射）。"""
     rms = float(np.sqrt(np.mean(x * x) + 1e-12))
@@ -102,14 +133,21 @@ def list_devices():
                 continue
             name = d["name"]
             if d.get("isLoopbackDevice"):
-                star = "★ " if name == default_loop_name else ""
+                base = base_device_name(name)
+                team = is_team_voice_device_name(base)
+                star = "" if team else ("★ " if name == default_loop_name else "")
+                if team:
+                    label = f"[队麦] {base}"
+                else:
+                    label = f"{star}[电脑声音] {base}"
                 devices.append({
                     "key": "loopback:" + name,
-                    "label": f"{star}[电脑声音] {name.replace(' [Loopback]', '')}",
+                    "label": label,
                     "name": name,
                     "index": i,
                     "rate": int(d["defaultSampleRate"]),
                     "channels": int(d["maxInputChannels"]),
+                    "team": team,
                 })
             elif d["maxInputChannels"] > 0:
                 devices.append({
@@ -120,8 +158,8 @@ def list_devices():
                     "rate": int(d["defaultSampleRate"]),
                     "channels": int(d["maxInputChannels"]),
                 })
-    # 回环设备排前面，默认回环（带★）最前
-    devices.sort(key=lambda x: (0 if x["key"].startswith("loopback:") else 1,
+    # 队麦虚拟设备排最前，其次默认回环（带★），再次其它回环，最后麦克风
+    devices.sort(key=lambda x: (0 if x.get("team") else (1 if x["key"].startswith("loopback:") else 2),
                                 0 if x["label"].startswith("★") else 1))
     return devices
 
@@ -187,9 +225,158 @@ class _Resampler:
         return out
 
 
+class TeamMonitor:
+    """把虚拟声卡（队麦）里采集到的原声回放到系统默认输出（耳机），替代 Windows 的「侦听此设备」。
+
+    只在字幕方向选了「[队麦] …」虚拟设备时启用：
+    - 采集线程每读到一块原始音频就 feed()，这里做重采样 + 音量 + 入队；
+    - 独立线程往默认输出设备阻塞写（约 40ms 一块），队列满时丢最旧的，避免延迟越积越大；
+    - 音量 0 = 静音（仍保持流打开，拖动滑块立即生效）；回放设备与采集的虚拟设备相同会成环，直接报错不打开。
+    """
+
+    def __init__(self, source_name="", volume=80.0, on_error=None):
+        self.source_name = base_device_name(source_name)
+        self.on_error = on_error
+        self._volume = self._clamp(volume)
+        self._q = queue.Queue(maxsize=8)
+        self._stop = threading.Event()
+        self._thread = None
+        self._out_rate = 48000
+        self._ctx = None      # (in_rate, [resampler_L, resampler_R])，仅 feed 线程使用
+        self._open_error = ""
+
+    @staticmethod
+    def _clamp(v):
+        try:
+            return max(0.0, min(100.0, float(v)))
+        except (TypeError, ValueError):
+            return 0.0
+
+    @property
+    def volume(self):
+        return self._volume
+
+    def set_volume(self, v):
+        self._volume = self._clamp(v)
+
+    def start(self):
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._open_error = ""
+        self._thread = threading.Thread(target=self._run, name="team-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                pass
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=1.5)
+        self._thread = None
+
+    @property
+    def alive(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    def feed(self, x, ch, rate):
+        """AudioCapture 线程调用：x 是交错的 float32 采样，ch 为声道数（1/2），rate 为采集采样率。"""
+        if self._stop.is_set() or self._volume <= 0.0:
+            return
+        if x.size == 0:
+            return
+        ch = max(1, int(ch))
+        frames = x[: x.size - (x.size % ch)].reshape(-1, ch)
+        if ch == 1:
+            frames = np.repeat(frames, 2, axis=1)
+        elif ch > 2:
+            frames = frames[:, :2]
+        if self._ctx is None or self._ctx[0] != rate:
+            self._ctx = (rate, [_Resampler(rate, self._out_rate), _Resampler(rate, self._out_rate)])
+        if rate != self._out_rate:
+            left = self._ctx[1][0].process(frames[:, 0])
+            right = self._ctx[1][1].process(frames[:, 1])
+            n = min(left.size, right.size)
+            if n == 0:
+                return
+            stereo = np.empty((n, 2), dtype=np.float32)
+            stereo[:, 0] = left[:n]
+            stereo[:, 1] = right[:n]
+        else:
+            stereo = frames.astype(np.float32, copy=False)
+        gain = self._volume / 100.0
+        if gain != 1.0:
+            stereo = stereo * gain
+        data = np.clip(stereo, -1.0, 1.0).astype("<f4", copy=False).tobytes()
+        try:
+            self._q.put_nowait(data)
+        except queue.Full:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._q.put_nowait(data)
+            except queue.Full:
+                pass
+
+    def _run(self):
+        p = shared_pyaudio()
+        stream = None
+        opened = False
+        try:
+            out = p.get_default_output_device_info()
+            out_name = base_device_name(out.get("name", ""))
+            if out_name and self.source_name and out_name.lower() == self.source_name.lower():
+                raise RuntimeError("队麦虚拟设备同时是系统默认输出（回放会循环），请把系统默认输出切回耳机")
+            self._out_rate = int(out.get("defaultSampleRate", 48000) or 48000)
+            self._ctx = None
+            stream = p.open(format=pyaudio.paFloat32, channels=2, rate=self._out_rate, output=True,
+                            output_device_index=out["index"],
+                            frames_per_buffer=max(256, int(self._out_rate * 0.04)))
+            opened = True
+            _stream_opened()
+            while not self._stop.is_set():
+                try:
+                    data = self._q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if data is None:
+                    break
+                if self._volume <= 0.0:
+                    continue
+                stream.write(data)
+        except Exception as e:  # noqa: BLE001
+            self._open_error = str(e)
+            if not self._stop.is_set() and self.on_error is not None:
+                try:
+                    self.on_error(str(e))
+                except Exception:
+                    pass
+        finally:
+            try:
+                if stream is not None:
+                    stream.stop_stream()
+                    stream.close()
+            except Exception:
+                pass
+            if opened:
+                _stream_closed()
+
+
 class AudioCapture(threading.Thread):
     def __init__(self, device_key, out_queue, on_level=None, on_error=None,
-                 gate=None, fallback_kind="loopback", mute_below=0.0):
+                 gate=None, fallback_kind="loopback", mute_below=0.0, monitor=None):
         super().__init__(daemon=True)
         self.device_key = device_key or ""
         self.q = out_queue
@@ -197,6 +384,7 @@ class AudioCapture(threading.Thread):
         self.on_error = on_error
         self.gate = gate                  # 可选：返回 True 才把音频入队（语音输入只在听的时候入队 / 字幕通道播放译音时丢弃）
         self.fallback_kind = fallback_kind  # 设备找不到时退回：loopback=默认电脑声音，input=默认麦克风
+        self.monitor = monitor            # 可选 TeamMonitor：队麦虚拟设备采集时同步回放到耳机
         self._noise_gate = _NoiseGate(mute_below)
         self._stop = threading.Event()
         self.last_data_at = 0.0   # 最近一次读到音频数据的时间（心跳，用于发现采集中断）
@@ -272,6 +460,11 @@ class AudioCapture(threading.Thread):
                 raw = stream.read(block, exception_on_overflow=False)
                 self.last_data_at = time.time()
                 x = np.frombuffer(raw, dtype=np.float32)
+                if self.monitor is not None:
+                    try:
+                        self.monitor.feed(x, ch, rate)
+                    except Exception:
+                        pass
                 if ch > 1 and x.size >= ch:
                     x = x[: x.size - (x.size % ch)].reshape(-1, ch).mean(axis=1)
                 if self.on_level is not None:

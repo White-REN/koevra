@@ -24,7 +24,7 @@ C:\Users\r6952\AppData\Local\Programs\Python\Python313\python.exe app.py
 ```
 
 - 源码版配置：项目目录 `config.json`；日志：项目目录 `valo.log`
-- 安装版：`installer\output\KOEVRA-1.2.0-Setup.exe`（93.2 MB，97,713,692 字节）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
+- 安装版：`installer\output\KOEVRA-1.2.0-Setup.exe`（93.2 MB，97,721,880 字节）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
 - 隐藏自检：`KOEVRA.exe --selftest` → 写 `<数据目录>\selftest.json`（窗口标题、数据目录、场景项、音频设备数、假名注音、overlay 尺寸）
 
 ## 3. 打包
@@ -40,7 +40,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 
 **打包踩过的坑（务必注意）**：
 
-1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.2.0 = 97,713,692 字节）和日志里的 `Successful compile`。
+1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.2.0 = 97,721,880 字节）和日志里的 `Successful compile`。
 2. 校验安装包完整性：文件末尾附近应能找到 `Inno Setup Setup Data` 标识（`data.rfind(...)` 在 size-1.5MB 左右，> 0 即完整）。
 3. 沙箱**禁止**运行安装包做静默安装测试（`/VERYSILENT` 会被安全策略拦截），只能靠 ISCC 成功 + 结构检查 + 打包版 `--selftest`；最终“双击下一步装完启动”需要用户确认。
 4. `build.py` 清理 `build/` 和 `dist/KOEVRA`，不会自动删旧安装包——打完手动删上一版 `installer/output/KOEVRA-*.exe`。
@@ -56,7 +56,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 | `furigana.py` | SudachiPy 分词取读音 → `(base, ruby)` 片段；不可用时退化纯文本 |
 | `subtitle.py` | `SubtitleBuffer`：流式片段拼接、断句（`SENT_END` 含 `。！？!?….`）、`max_lines`、`tidy`（仅日语去空格，非日语保留空格）、`total_dst`、`src_tail()`；`on_final(text)` 回调：每收尾一句译文触发（字幕记录用；空回调异常被吞掉不影响字幕） |
 | `gemini_live.py` | Live WebSocket 客户端线程：setup（`translationConfig.targetLanguageCode`、`inputAudioTranscription`（字幕方向 `{}` 自动识别；语音方向 `{"languageCodes":["zh-CN"]}`）、`outputAudioTranscription`）、`_sender/_receiver/_pinger`（`PING_INTERVAL = 1.0` 秒 ping 一次上报 `sig.latency`）、自动重连+指数退避、`sessionResumption` 句柄续接、`voice_mode=True` 时把 `modelTurn` 的 inlineData 音频通过 `sig.audio` 发出（当前 UI 不用）、`send_audio_end()` |
-| `audio_capture.py` | `shared_pyaudio()` / `reset_shared_pyaudio()`（**全进程单例** PyAudio，活动流计数）、`list_devices()`（回环+输入，`loopback:`/`input:` key，默认回环带 ★）、`list_inputs()`（仅麦克风，默认输入带 ★）、`AudioCapture(device_key, queue, on_level, on_error, gate, fallback_kind, mute_below=0)`（16k 单声道 s16 分块 100ms，`last_data_at` 心跳；`_Resampler` 重采样）、`_level_percent(x)`（-60~0dB → 0~100 电平百分比）、`_NoiseGate(threshold, hold=0.30)`：`apply(chunk, now)` 低于阈值且超出 0.3s hangover → 返回等长全 0 静音块（保持 100ms 节拍），超过阈值放行并续 0.3s；`mute_below` 属性可在运行中直接改，下一块立即生效 |
+| `audio_capture.py` | `shared_pyaudio()` / `reset_shared_pyaudio()`（**全进程单例** PyAudio，活动流计数）、`list_devices()`（回环+输入，`loopback:`/`input:` key；虚拟输出设备 Steam Streaming Speakers / CABLE Input / VoiceMeeter 等经 `is_team_voice_device_name()` 识别为 `team: True`，标签 `[队麦] …` 并排最前；默认回环带 ★）、`base_device_name()` / `is_team_voice_device_name()` / `is_team_voice_key()`、`list_inputs()`（仅麦克风，默认输入带 ★）、`TeamMonitor(source_name, volume, on_error)`（队麦回放线程：`feed(x, ch, rate)` 在采集线程内做立体声/重采样/增益后入队（满则丢最旧），独立线程写默认输出（约 40ms 缓冲，float32/2ch，按默认输出采样率）；`set_volume` / `volume` 实时生效（0=静音丢弃）；默认输出与队麦源同名时报错防成环；`start/stop/alive`）、`AudioCapture(device_key, queue, on_level, on_error, gate, fallback_kind, mute_below=0, monitor=None)`（16k 单声道 s16 分块 100ms，`last_data_at` 心跳；每读一块原始 float32 先 `monitor.feed(x, ch, rate)` 再降混做 ASR；`_Resampler` 重采样）、`_level_percent(x)`（-60~0dB → 0~100 电平百分比）、`_NoiseGate(threshold, hold=0.30)`：`apply(chunk, now)` 低于阈值且超出 0.3s hangover → 返回等长全 0 静音块（保持 100ms 节拍），超过阈值放行并续 0.3s；`mute_below` 属性可在运行中直接改，下一块立即生效 |
 | `hotkey.py` | 全局触发键：`DEFAULT_PTT_VK=0x77`（F8）、`MOUSE_BACK_VK=0x05` / `MOUSE_FWD_VK=0x06`、`normalize_vk(v)`（1–254 非法回 F8）、`vk_name(vk)`（常用键/鼠标侧键/Windows `GetKeyNameTextW`）、`is_down(vk)`（`GetAsyncKeyState` 轮询，不装钩子、无需管理员，游戏前台可用） |
 | `signals.py` | `AppSignals`：`source/target/status/info/error/level/latency/audio/turn_complete` |
 | `theme.py` | 调色板常量、`font_ui/font_mono`、`apply_theme(app)` 全局 QSS |
@@ -87,7 +87,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 侧边栏 `NAV = [("01","实时翻译"),("02","外语→中文"),("03","中文→外语"),("04","字幕记录"),("05","设置")]`；stack 顺序同 NAV，常量 `PAGE_HISTORY=3`、`PAGE_SETTINGS=4`（`_goto_style` 用 `PAGE_SETTINGS`）。
 
 - **01 实时翻译**：一键开翻（`btn_start/btn_stop` + `status_dot/status_label/latency_label/state_tag`）；左卡「音频来源」（`scene_seg` 游戏/直播/视频 + `device_combo` + `btn_device_drop` + `btn_refresh` + 提示 + `device_note`）；右卡「语音输入」（`voice_lang_seg` + `voice_mic_combo` + `btn_voice_mic_drop` + `btn_voice_mic_refresh` + 提示 `voice_hint`（随触发方式/按键动态更新）+ `voice_mic_note`）；底部「音频电平」`level_bar/level_pct/level_caption`、「本次会话」`session_label/session_num`。
-- **02 外语→中文**：`btn_sub_start/btn_sub_stop`、`sub_dot/sub_label/sub_latency/sub_tag`；配置卡（同 03 页样式，可直接操作，与首页同步）：行序为「使用场景 `scene_seg2` → 音频来源 `device_combo2/btn_device_drop2/btn_refresh2` + 说明小字 `device_note2` → 输出位置 `sub_info_out`（「独立悬浮窗 · 中文字幕」）+ `btn_sub_style`（跳设置→字幕样式·外翻中）」；`device_note2` 与 03 页麦克风提示同款：回环时显示「字幕翻译会用这个音频来源采集电脑里播放的声音。」，选中麦克风输入时变 WARN 色「当前是麦克风输入：听不到电脑里播放的声音，请切回带 ★ 的 [电脑声音]。」；底部 `sub_level_*`（含阈值滑块 `sub_threshold_slider` / 数值 `sub_threshold_val`）、`sub_session_*`（与主页同步更新）。
+- **02 外语→中文**：`btn_sub_start/btn_sub_stop`、`sub_dot/sub_label/sub_latency/sub_tag`；配置卡（同 03 页样式，可直接操作，与首页同步）：行序为「使用场景 `scene_seg2` → 音频来源 `device_combo2/btn_device_drop2/btn_refresh2` + 说明小字 `device_note2` → 输出位置 `sub_info_out`（「独立悬浮窗 · 中文字幕」）+ `btn_sub_style`（跳设置→字幕样式·外翻中）」；`device_note2` 与说明同行右侧有队麦回放控件 `team_monitor_label / team_monitor_slider(0-100) / team_monitor_val`（`_team_monitor_widgets`，只有选中 `[队麦]` 虚拟设备时才显示，运行中仍可调，`_on_team_monitor_volume` 写 `team_monitor_volume` 并实时改 `TeamMonitor.volume`）；`device_note2`：队麦源显示 ACCENT 色「队麦模式：只翻队友语音；游戏「语音聊天 → 输出设备」也要选它，原声会自动回放到默认耳机。」，普通回环显示「字幕翻译会用这个音频来源采集电脑里播放的声音。」，选中麦克风输入时变 WARN 色「当前是麦克风输入：听不到电脑里播放的声音，请切回带 ★ 的 [电脑声音]。」；底部 `sub_level_*`（含阈值滑块 `sub_threshold_slider` / 数值 `sub_threshold_val`）、`sub_session_*`（与主页同步更新）。
 - **03 中文→外语**：`btn_voice_start/btn_voice_stop`、`v_dot/v_label/v_latency/v_tag`；配置卡：`voice_lang_seg2`、`voice_mic_combo2/btn_voice_mic_drop2/btn_voice_mic_refresh2`、`voice_mic_note2`、`voice_mode_seg2`（按住说话/常开翻译）+ `btn_ptt_key`（显示当前触发键，点击进入按键捕获）、`voice_info_out`（「独立悬浮窗 · 外语文字」）+ `btn_voice_style`（跳设置→字幕样式·中翻外）；底部 `v_level_*`（麦克风电平，`_on_voice_level` 更新，`_tick` 回落；含阈值滑块 `v_threshold_slider` / 数值 `v_threshold_val`）、`v_session_*`。**「最近输出」卡已删除**（`v_view` / `_update_voice_view()` 已移除），页面结构：启停卡 → 配置卡 → 音频电平 | 本次会话。
 - **04 字幕记录**：`_page_history()`；控制卡两行——第一行方向分段 `hist_dir_seg`（外翻中 / 中翻外，内存状态 `_hist_dir`） + 计数 `hist_count`（`外翻中 · 共 N 条 · 保留 X 天`）；第二行「保留天数」`hist_days_combo`（QComboBox，1/3/7/14/30 天）+ 箭头 `btn_hist_days_drop`（`_wire_drop(..., "histdays")`，同样吞点击、支持滚轮）+「确定」`btn_hist_days_apply`（`_apply_history_days()` 才写 `history_days`、清理、落盘），右侧 `btn_hist_export`（`_on_history_export()` → `QFileDialog` 导出当前方向：CSV utf-8-sig `时间,方向,译文,原文` / TXT；空记录不弹框；取消无副作用）、`btn_hist_refresh`、`btn_hist_clear`（只清当前方向，确认框写明方向）。列表 `hist_scroll / hist_body / hist_body_v`，`_refresh_history_view()` 重建（只取当前方向 `recs`，按天分组：今天/昨天/日期，新→旧，最多显示 `HISTORY_DISPLAY_LIMIT=300` 条，超出有提示；移除旧条目前 `setParent(None)` 再 `deleteLater()`，否则测试的 `findChildren` 会拿到待销毁旧条目）。每条 `_history_row()` = 时间 + 方向标签（外→中 蓝 / 中→外 绿）+ 译文（可选中复制）+ 原文。数据方法：`_history_load()`（启动读 `history.jsonl` + 清理过期）、`_history_prune(save)`、`_history_save()`（原子写）、`_record_history(dir,dst,src)`（追加内存 + 追加写文件；当前在 04 页时 400ms 合并刷新 `_hist_refresh_timer`）、`_hist_dir_of(rec)` / `_hist_label(dir)`、`_on_history_dir_changed(index)`、`_sync_hist_days_combo()`。记录来源：`SubtitleBuffer.on_final` → `_on_sub_line_final`（译文套术语替换后记录，原文取 `buf.src_tail()`）/ `_on_voice_line_final`（`voice_buf.src_tail()` 中文原话）。操作反馈写本页 `hist_msg`（`_hist_notify(msg, tip)`，**不要用 `_set_status`**，运行中用它会把字幕状态覆成 idle）；实时追加刷新 `_refresh_history_view(keep_scroll=True)` 保持滚动位置（`_restore_hist_scroll` 带 RuntimeError 保护），切方向/手动刷新/改天数回顶部；`_on_nav` 进 04 页先 `_sync_hist_days_combo()` 丢弃未点「确定」的下拉选择。
 - **05 设置**：可滚动长页（`_settings_scroll`，字幕样式板块 `_sec_style`），大标题分板块：API 密钥（`key_combo` 可编辑 + `btn_key_drop` + `btn_save_key` + `show_key`）、字幕样式（`style_seg` 外翻中/中翻外 + 4 滑块 `sl_font/sl_lines/sl_alpha/sl_width` 及对应值标签 `lab_font/lab_lines/lab_alpha/lab_width`、`chk_src`、`chk_furigana`、`btn_move/btn_preview/btn_clear`）、术语替换 `gloss_edit`、翻译提示词 `prompt_edit`、`btn_save`、使用帮助。样式方法：`_style(key=None)` 取当前方向样式、`_sync_style_seg()`、`_load_style_controls()` 回填控件（blockSignals）、`_on_style_target_changed(index)`、`_goto_style("sub"|"voice")`（切方向 + 跳到设置页并滚到 `_sec_style`）。
@@ -117,6 +117,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
   "prompts": {"game": "...", "live": "...", "video": "..."},
   "voice_prompts": {"ja-JP": "...", "en-US": "...", "ko-KR": "..."},
   "sub_threshold": 0,               // 02 页收音阈值（电平百分比 0-80，0=关闭）
+  "team_monitor_volume": 80,        // 队麦模式回放音量（0-100，0=不回放）
   "voice_threshold": 0,             // 03 页麦克风阈值（0-80，0=关闭）
   "system_prompt": "...",           // = prompts[scenario]
   "glossary": "原文=译文\n...",
@@ -133,7 +134,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 }
 ```
 
-- `load_config()` 会归一化：`sub_threshold` / `voice_threshold` 收敛到 0–80（非法值回 0）；旧 `api_key` 迁移成 `api_keys`；`prompts` 缺失/写死「（日语、英语或韩语）」的旧默认自动升级为「（自动识别语种，不限语言）」；`voice_prompts` 里旧版“直接说出译文 / say the translation directly”的口播提示词自动换文本版；`source_lang` 已废弃（不再使用）。**样式迁移**：旧配置没有 `styles` 时，把顶层 `font_size/max_lines/bg_opacity/overlay_width/show_source/furigana` 同时作为 `styles.sub` 和 `styles.voice` 的初始值；`styles` 缺项/越界由 `_norm_style()` 补齐收敛；`save_config()` 写盘前把 `styles.sub` 镜像回顶层旧键（兼容旧版读取）。
+- `load_config()` 会归一化：`sub_threshold` / `voice_threshold` 收敛到 0–80（非法值回 0）；`team_monitor_volume` 收敛到 0–100（默认 80）；旧 `api_key` 迁移成 `api_keys`；`prompts` 缺失/写死「（日语、英语或韩语）」的旧默认自动升级为「（自动识别语种，不限语言）」；`voice_prompts` 里旧版“直接说出译文 / say the translation directly”的口播提示词自动换文本版；`source_lang` 已废弃（不再使用）。**样式迁移**：旧配置没有 `styles` 时，把顶层 `font_size/max_lines/bg_opacity/overlay_width/show_source/furigana` 同时作为 `styles.sub` 和 `styles.voice` 的初始值；`styles` 缺项/越界由 `_norm_style()` 补齐收敛；`save_config()` 写盘前把 `styles.sub` 镜像回顶层旧键（兼容旧版读取）。
 - 源码版当前 `device_key` 是 `loopback:H27T6 -2 (HD Audio Driver for Display Audio) [Loopback]`、`voice_mic_key` 是 `input:麦克风 (DroidCam Audio)`（测试时耳机没连、默认设备变了被写回，属正常状态，用户可自行切回 EDIFIER）。
 - API Key 明文存 `config.json`；不要外发该文件。
 - **字幕记录文件**：`<数据目录>\history.jsonl`（源码版=项目目录，安装版=`%LOCALAPPDATA%\KOEVRA`），每行一条 `{"ts": 1798..., "dir": "sub"|"voice", "dst": "译文", "src": "原文"}`；启动时 `_history_load()` 读入并按 `history_days` 清理过期记录；`load_config()` 把 `history_days` 收敛到 1–90（非法值回 7）。清空记录只清这个文件，不动 `config.json`。
@@ -160,6 +161,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - 两路字幕拆成两个独立悬浮窗（`overlay` 外翻中 / `overlay_v` 中翻外）：各自宽度/透明度/字号/原文开关/位置，拖动互不影响（各记 `overlay_x/y`、`voice_overlay_x/y`）；「移动字幕」只作用于当前样式方向；修掉锁定后「按住这里拖动字幕框」提示残留在屏幕上的老问题
 - 中翻外译成日语时译文汉字上方也标假名注音（`vdst_ruby` 块，跟随 voice 样式的 `furigana` 开关；设置页中翻外方向不再禁用假名开关）
 - 02/03 页收音阈值：电平卡内加滑块（0–80%，最左「关闭」）+ 黄色刻度标记；低于阈值的音频块在 `AudioCapture` 里替换为等长静音（`_NoiseGate`，0.3s hangover 防切句尾），两路阈值独立保存、运行中拖动立即生效；电平说明低于阈值时显示「低于阈值 · 已忽略」
+- 队麦模式（零驱动、复用已有虚拟输出设备）：`list_devices()` 自动把 Steam Streaming Speakers / CABLE Input / VoiceMeeter 等标成 `[队麦] …` 并排最前；选中后字幕方向启动时 `_ensure_team_monitor()` 创建 `TeamMonitor` 并挂到 `AudioCapture.monitor`，由它把队友原声回放到系统默认输出（音量滑块 `team_monitor_volume`，0 不创建/静音，运行中可调；`_stop_sub` / `_on_error` / 状态 error/stopped 都会 `_stop_team_monitor()`）；系统默认输出与队麦源同名时 TeamMonitor 报错防成环。
 - ~~进程级「[游戏语音] 仅队友麦」~~（**已移除**）：2026-12-23 实机复核，当前无畏契约的队麦混在 `VALORANT-Win64-Shipping.exe` 单条音频会话里，`RiotClientServices.exe`/`Riot Client.exe` 均无音频会话；进程回环拿不到纯队麦。已删除 `GameVoiceCapture`、`gamevoice:riot` 来源与 `capture-system-or-process-audio` 依赖（`requirements.txt`、spec、`THIRD_PARTY_NOTICES.md` 同步移除）；旧配置 `device_key == "gamevoice:riot"` 在 `load_config()` 自动回退为空。只翻队麦统一走「VB-CABLE + 游戏语音聊天输出设备」方案（帮助页/README 已重写）
 - 中翻外「按住说话」：`voice_input_mode="ptt"`（默认，旧配置自动补）+ `ptt_key`（默认 F8）；连接/麦克风常驻，`_make_voice_capture` 在 PTT 模式给 `AudioCapture(gate=lambda: self._ptt_sending)`，不按键时音频块不入队；`_ptt_timer`（35ms 轮询 `hotkey.is_down`）→ `_ptt_press/_ptt_release`；按下清 `voice_buf.clear_visible()`（保留 `total_dst`）、悬浮窗显示「正在听…」；松开置 `_ptt_pending` 并调 `_voice_client.send_audio_end()`，`_ptt_finish_timer` 每 80ms 检查输出静默（目标译文静默 0.65s 或最多 6s）→ `_finish_ptt_copy()`：`voice_buf.finalize()` 收尾、把外语行写 `QApplication.clipboard()`、状态显示「已复制到剪贴板（N 字）」1.8s 后恢复；无内容不动剪贴板；再次按下先把未收尾的上一段复制掉；03 页 `voice_mode_seg2` / `btn_ptt_key`，按键捕获在 `eventFilter` 顶部（捕获时用 app 级 eventFilter，`nativeVirtualKey` 存键码，支持鼠标侧键 XButton，Esc 取消），运行中禁用；状态/错误/停止清 PTT 状态与定时器；常开模式 gate=None 行为不变。
 - 悬浮窗清空/停止辅助：`_clear_overlay_displays(placeholders=False, keep_totals=())` 清两路 `buf/voice_buf`（`keep_totals` 指定的方向保留 `total_dst`）、清内容和预览并隐藏两窗；`_clear()` 调它时传 `placeholders=True`（运行中的方向回到「待命」），`_stop_*` 传 `placeholders=False`（两窗直接收起）。
@@ -172,7 +174,8 @@ python build.py --app-only   # 只出 dist/KOEVRA
 
 - 语音输入方向目前**只显示文字**，不合成语音、不写虚拟麦克风（播放/语音输出相关 `voice_out.py` 未保留；`hotkey.py` 已按新的按住说话+剪贴板方案重建）。
 - 语音输入默认**按住说话**（`voice_input_mode=ptt`），但为了按下即说，麦克风采集线程和 Gemini 连接保持常驻，不按键时不发送音频——仍会占用所选麦克风；需要完全空闲可点停止或切回常开（常开模式下持续上行）。松开后要等译文收尾（通常 0.5–1.5s）才写剪贴板；没有内容不改剪贴板。触发键用 `GetAsyncKeyState` 全局轮询（非钩子），个别独占 raw input 的游戏可能读不到，可换键。
-- 游戏内置语音如果和音效在同一进程内混音（无畏契约当前版本、CS2、Apex、PUBG 等），系统层面拆不开队麦；只能靠游戏内「语音聊天 → 输出设备」单独选设备（VB-CABLE）分流（无畏契约、守望先锋 2、堡垒之夜、英雄联盟支持），或让队友改用 Discord / KOOK / Steam 语音。
+- 游戏内置语音如果和音效在同一进程内混音（无畏契约当前版本、CS2、Apex、PUBG 等），系统层面拆不开队麦；只能靠游戏内「语音聊天 → 输出设备」单独选虚拟设备（Steam Streaming Speakers / VB-CABLE / VoiceMeeter）分流（无畏契约、守望先锋 2、堡垒之夜、英雄联盟支持），或让队友改用 Discord / KOOK / Steam 语音。
+- 队麦模式回放走系统默认输出（约 40ms 缓冲 + 输出设备延迟，通常几十到一百多毫秒）；默认输出不能是那个队麦虚拟设备（否则会成环，TeamMonitor 报错不打开）；没装 Steam / VB-CABLE / VoiceMeeter 时列表里不会有 `[队麦]` 项。
 - 术语替换（`glossary`）只作用于字幕方向（`_refresh_overlay` 里对 `buf` 生效），语音方向未套用。
 - 中翻外假名注音只作用于**译成日语**时的译文汉字（`voice_target == "ja-JP"`）；译成英语/韩语不标；中文原话小字（`vsrc`）是中文，不注音。设置页「汉字上方标假名」两个方向都可开，各存各的 `furigana`。
 - 02 页「输出位置」的文案仍是只读说明（旁边的「调整字幕样式」按钮可跳到设置）；02/03 页结构：启停卡 → 配置卡（可直接改）→ 音频电平 | 本次会话（03 页的「最近输出」已砍掉，记录统一在 04 页看）。

@@ -97,4 +97,4 @@
 - 三角洲行动语音设置（社区教程，输入/输出设备） —— <https://598959950@game.sohu.com/a/1049636105_122647651>
 - Windows Application Loopback（按进程树抓取，Windows 10 build 20348+）说明 —— <https://github.com/peilinok/winaudio/blob/main/README.zh-CN.md>
 - 微软 WASAPI 环回录制文档 —— <https://learn.microsoft.com/zh-cn/Windows/Win32/coreaudio/loopback-recording>
-- KOEVRA 当前实现：已移除进程级 `[游戏语音] 仅队友麦` 来源与 `capture-system-or-process-audio` 依赖；统一用「[电脑声音] 设备回环 + VB-CABLE 语音输出分流」只翻队麦。
+- KOEVRA 当前实现：已移除进程级 `[游戏语音] 仅队友麦` 来源与 `capture-system-or-process-audio` 依赖；改为**零驱动的队麦模式**——自动把 Steam Streaming Speakers / CABLE Input / VoiceMeeter 标成 `[队麦]` 来源（复用已有虚拟输出设备，不必自己写驱动），采集其回环做字幕，并在软件内把队友原声回放到默认耳机（02 页回放音量，替代 Windows「侦听此设备」）。

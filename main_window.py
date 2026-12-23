@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from audio_capture import AudioCapture, list_devices, list_inputs, reset_shared_pyaudio
+from audio_capture import AudioCapture, TeamMonitor, is_team_voice_key, list_devices, list_inputs, reset_shared_pyaudio
 from config import (
     APP_DIR, DEFAULT_PROMPTS, SCENES, STYLE_DEFAULTS, STYLE_TARGETS, VOICE_LANGS, save_config,
 )
@@ -79,6 +79,7 @@ class MainWindow(QMainWindow):
 
         self.audio_q = None
         self.capture = None
+        self._team_monitor = None   # 队麦模式：把虚拟设备里的队友原声回放到默认耳机
         self.client = None
         self.running = False          # 字幕方向（外语 → 中文）是否在跑
         self.voice_running = False    # 语音输入方向（中文 → 外语）是否在跑
@@ -475,7 +476,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_refresh)
         v.addLayout(row)
 
-        hint = QLabel("想只翻队友麦：装 VB-CABLE，把游戏「语音聊天 → 输出设备」设为 CABLE Input，这里选 [电脑声音] CABLE Input。")
+        hint = QLabel("只翻队友麦：把游戏「语音聊天 → 输出设备」设为 Steam Streaming Speakers / CABLE Input 等虚拟设备，这里选带 [队麦] 的选项（会自动回放到耳机）。")
         hint.setFont(font_ui(9))
         hint.setStyleSheet(f"color: {TEXT_2};")
         hint.setWordWrap(True)
@@ -809,10 +810,27 @@ class MainWindow(QMainWindow):
         self.device_note2.setFont(font_ui(9))
         self.device_note2.setStyleSheet(f"color: {TEXT_3};")
         self.device_note2.setWordWrap(True)
-        nv = QVBoxLayout()
-        nv.setContentsMargins(0, 4, 0, 10)
-        nv.addWidget(self.device_note2)
-        cv.addLayout(nv)
+        nrow = QHBoxLayout()
+        nrow.setContentsMargins(0, 2, 0, 8)
+        nrow.setSpacing(8)
+        nrow.addWidget(self.device_note2, 1)
+        self.team_monitor_label = QLabel("回放音量")
+        self.team_monitor_label.setFont(font_ui(9))
+        self.team_monitor_label.setStyleSheet(f"color: {TEXT_2};")
+        self.team_monitor_slider = QSlider(Qt.Orientation.Horizontal)
+        self.team_monitor_slider.setRange(0, 100)
+        self.team_monitor_slider.setSingleStep(1)
+        self.team_monitor_slider.setPageStep(5)
+        self.team_monitor_slider.setFixedWidth(110)
+        self.team_monitor_slider.setToolTip("队麦模式下把队友原声回放到系统默认输出（耳机）的音量；拖到最左 = 不回放")
+        self.team_monitor_val = QLabel("80%")
+        self.team_monitor_val.setFont(font_mono(8))
+        self.team_monitor_val.setFixedWidth(34)
+        self.team_monitor_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._team_monitor_widgets = [self.team_monitor_label, self.team_monitor_slider, self.team_monitor_val]
+        for w in self._team_monitor_widgets:
+            nrow.addWidget(w)
+        cv.addLayout(nrow)
         cv.addWidget(self._divider())
 
         self.sub_info_out = QLabel("独立悬浮窗 · 中文字幕")
@@ -1533,13 +1551,14 @@ class MainWindow(QMainWindow):
         cv.addWidget(self._divider())
         cv.addSpacing(10)
         cv.addWidget(self._help_block(
-            "只翻队友语音、不翻枪声（VB-CABLE）",
-            "1. 安装 VB-CABLE 并重启一次；<br>"
-            "2. 游戏内「设置 → 音频 → 语音聊天 → 输出设备」选 <b>CABLE Input</b>（游戏主输出/耳机保持不变）；"
+            "只翻队友语音、不翻枪声（队麦模式）",
+            "1. 准备一个虚拟输出设备：Steam 自带的 <b>Steam Streaming Speakers</b> 即可（不用装其它东西），"
+            "也可以用 VB-CABLE 的 <b>CABLE Input</b> 或 VoiceMeeter；本软件会自动把它识别成 <b>[队麦] …</b> 来源；<br>"
+            "2. 游戏内「设置 → 音频 → 语音聊天 → 输出设备」选这个虚拟设备（游戏主输出/耳机保持不变）；"
             "无畏契约、守望先锋 2、堡垒之夜、英雄联盟、Discord 等支持单独选语音输出设备的都适用；<br>"
-            "3. 本软件音频来源选 <b>[电脑声音] CABLE Input</b>；<br>"
-            "4. 想自己还能听到队友：Windows 声音设置 → 录制 → <b>CABLE Output</b> → 属性 → 侦听 → "
-            "勾选「侦听此设备」并选你的耳机。<br>"
+            "3. 本软件音频来源选对应的 <b>[队麦] …</b>；队友原声会自动回放到你的默认耳机（不用再开 Windows 的侦听），"
+            "音量在 02 页「回放音量」滑块调节（0 = 不回放）；<br>"
+            "4. 系统默认输出请保持是耳机，不要设成那个虚拟设备。<br>"
             "CS2 / Apex / PUBG 等语音与音效混在同一进程的游戏系统无法拆分，只能整段翻译或改用 Discord 语音。"))
         cv.addSpacing(10)
         cv.addWidget(self._divider())
@@ -1847,7 +1866,14 @@ class MainWindow(QMainWindow):
         key = self._device_combos[0].currentData() or ""
         home = getattr(self, "device_note", None)
         page2 = getattr(self, "device_note2", None)
-        if key.startswith("input:"):
+        if is_team_voice_key(key):
+            if home is not None:
+                home.setText("队麦模式：只采集这个虚拟设备里的队友语音，并自动回放到默认耳机（02 页可调回放音量）。")
+                home.setStyleSheet(f"color: {ACCENT};")
+            if page2 is not None:
+                page2.setText("队麦模式：只翻队友语音；游戏「语音聊天 → 输出设备」也要选它，原声会自动回放到默认耳机。")
+                page2.setStyleSheet(f"color: {ACCENT};")
+        elif key.startswith("input:"):
             text, color = "当前是麦克风输入：听不到电脑里播放的声音，请切回带 ★ 的 [电脑声音]。", WARN
             for note in (home, page2):
                 if note is not None:
@@ -1865,6 +1891,7 @@ class MainWindow(QMainWindow):
                 if note is not None:
                     note.setText("")
                     note.setStyleSheet(f"color: {TEXT_3};")
+        self._sync_team_monitor_ui()
 
     def _on_device_activated(self, index):
         combo = self.sender()
@@ -2011,6 +2038,7 @@ class MainWindow(QMainWindow):
         self.chk_src.toggled.connect(self._on_show_src)
         self.chk_furigana.toggled.connect(self._on_furigana)
         self.scene_seg.changed.connect(self._on_scene_changed)
+        self.team_monitor_slider.valueChanged.connect(self._on_team_monitor_volume)
         self.scene_seg2.changed.connect(self._on_scene_changed)
         self.style_seg.changed.connect(self._on_style_target_changed)
         self.btn_sub_style.clicked.connect(lambda: self._goto_style("sub"))
@@ -2288,12 +2316,95 @@ class MainWindow(QMainWindow):
 
     def _make_capture(self):
         bridge = self._sess_sig
+        monitor = self._ensure_team_monitor()
         return AudioCapture(
             self.cfg.get("device_key", ""), self.audio_q,
             on_level=lambda v, s=bridge: s.level.emit(v),
             on_error=lambda m, s=bridge: s.error.emit("音频采集失败：" + m),
             mute_below=self._sub_threshold(),
+            monitor=monitor,
         )
+
+    # ---------- 队麦模式：虚拟设备来源 + 内置回放 ----------
+    def _team_voice_selected(self):
+        return is_team_voice_key(self.cfg.get("device_key", "") or "")
+
+    def _team_monitor_volume(self):
+        try:
+            v = int(self.cfg.get("team_monitor_volume", 80))
+        except (TypeError, ValueError):
+            v = 80
+        return max(0, min(100, v))
+
+    def _show_team_monitor_val(self, v):
+        if not hasattr(self, "team_monitor_val"):
+            return
+        v = int(v)
+        if v <= 0:
+            self.team_monitor_val.setText("关闭")
+            self.team_monitor_val.setStyleSheet(f"color: {TEXT_3};")
+        else:
+            self.team_monitor_val.setText(f"{v}%")
+            self.team_monitor_val.setStyleSheet(f"color: {ACCENT};")
+
+    def _sync_team_monitor_ui(self):
+        if not hasattr(self, "team_monitor_slider"):
+            return
+        team = self._team_voice_selected()
+        for w in self._team_monitor_widgets:
+            w.setVisible(team)
+        if team:
+            v = self._team_monitor_volume()
+            self.team_monitor_slider.blockSignals(True)
+            self.team_monitor_slider.setValue(v)
+            self.team_monitor_slider.blockSignals(False)
+            self._show_team_monitor_val(v)
+
+    def _on_team_monitor_volume(self, v):
+        v = max(0, min(100, int(v)))
+        self.cfg["team_monitor_volume"] = v
+        save_config(self.cfg)
+        self._show_team_monitor_val(v)
+        log.info("team_monitor_volume -> %d", v)
+        if not self.running or not self._team_voice_selected():
+            return
+        if v > 0:
+            self._ensure_team_monitor()
+        elif self._team_monitor is not None:
+            self._team_monitor.set_volume(0)
+
+    def _ensure_team_monitor(self):
+        """字幕方向选了队麦虚拟设备且回放音量 > 0 时，确保回放线程已启动（采集重启用同一实例）。"""
+        if not self._team_voice_selected():
+            return None
+        vol = self._team_monitor_volume()
+        if vol <= 0:
+            if self._team_monitor is not None:
+                self._team_monitor.set_volume(0)
+            return None
+        if self._team_monitor is None:
+            bridge = self._sess_sig
+            name = (self.cfg.get("device_key", "") or "").partition(":")[2]
+            mon = TeamMonitor(source_name=name, volume=vol,
+                              on_error=lambda m, s=bridge: s.error.emit("队麦回放失败：" + m))
+            self._team_monitor = mon
+            mon.start()
+            if self.capture is not None:
+                self.capture.monitor = mon
+            log.info("team monitor start: volume=%d source=%s", vol, name)
+        else:
+            self._team_monitor.set_volume(vol)
+        return self._team_monitor
+
+    def _stop_team_monitor(self):
+        mon = self._team_monitor
+        self._team_monitor = None
+        if mon is not None:
+            try:
+                mon.stop()
+            except Exception:
+                pass
+            log.info("team monitor stop")
 
     def _make_voice_capture(self, bridge):
         gate = (lambda: bool(self._ptt_sending)) if self._voice_input_mode() == "ptt" else None
@@ -2366,6 +2477,7 @@ class MainWindow(QMainWindow):
             pass
         self.client = None
         self.capture = None
+        self._stop_team_monitor()
         self.audio_q = None
         self._sess_sig = None
         self._session_t0 = None
@@ -2617,12 +2729,14 @@ class MainWindow(QMainWindow):
                 lab.setText("—")
                 lab.setStyleSheet(f"color: {TEXT_3};")
         elif s == "error":
+            self._stop_team_monitor()
             self.buf.reset()
             self.overlay.set_content([], "", "")
             self.overlay.set_placeholder("")
             self._set_status("error", "连接失败")
         elif s == "stopped":
             if self.running:
+                self._stop_team_monitor()
                 self.buf.reset()
                 self.overlay.set_content([], "", "")
                 self.overlay.set_placeholder("")
@@ -2643,6 +2757,7 @@ class MainWindow(QMainWindow):
         if not self._is_current():
             return
         log.warning("error: %s", msg)
+        self._stop_team_monitor()
         self.buf.reset()
         self.overlay.set_content([], "", "")
         self.overlay.set_placeholder("")
