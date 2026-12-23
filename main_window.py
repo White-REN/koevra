@@ -24,6 +24,7 @@ from audio_capture import (
 from config import (
     APP_DIR, DEFAULT_PROMPTS, SCENES, STYLE_DEFAULTS, STYLE_TARGETS, VOICE_LANGS, save_config,
 )
+import hotkey
 from gemini_live import GeminiLiveClient
 from overlay import SubtitleOverlay
 from signals import AppSignals
@@ -114,6 +115,17 @@ class MainWindow(QMainWindow):
         self._scene_segs = []         # 首页与 02 页的「使用场景」分段控件（同步）
         self._device_combos = []      # 首页与 02 页的音频来源下拉框（同步）
         self._last_voice_level = 0.0
+        # 中文→外语 按住说话（PTT）：连接/麦克风常驻，按住触发键才发送音频，松开复制外语到剪贴板
+        self._ptt_down = False
+        self._ptt_sending = False
+        self._ptt_was_down = False
+        self._ptt_pending = False
+        self._ptt_got_output = False
+        self._ptt_got_target = False
+        self._ptt_release_at = 0.0
+        self._ptt_last_output_at = 0.0
+        self._ptt_last_target_at = 0.0
+        self._capturing_ptt = False
         # 字幕记录（04 页）：内存里保存最近的记录，同时追加写 history.jsonl
         self._history = []
         self._history_dirty = True
@@ -134,6 +146,18 @@ class MainWindow(QMainWindow):
         self.timer = QTimer(self)
         self.timer.setInterval(120)
         self.timer.timeout.connect(self._tick)
+
+        # 按住说话：全局轮询触发键 + 松开后等译文收尾再写剪贴板
+        self._ptt_timer = QTimer(self)
+        self._ptt_timer.setInterval(35)
+        self._ptt_timer.timeout.connect(self._poll_ptt_key)
+        self._ptt_finish_timer = QTimer(self)
+        self._ptt_finish_timer.setInterval(80)
+        self._ptt_finish_timer.timeout.connect(self._check_ptt_finish)
+        self._ptt_status_timer = QTimer(self)
+        self._ptt_status_timer.setSingleShot(True)
+        self._ptt_status_timer.setInterval(1800)
+        self._ptt_status_timer.timeout.connect(self._restore_voice_status)
 
         # 字幕记录页在显示时收到新记录：合并 400ms 再刷新列表，避免每句都重建
         self._hist_refresh_timer = QTimer(self)
@@ -504,11 +528,11 @@ class MainWindow(QMainWindow):
         mrow.addWidget(self.btn_voice_mic_refresh)
         v.addLayout(mrow)
 
-        hint = QLabel("选你说话用的麦克风（★ 是系统默认输入）。点「开始翻译」后常开采集，你说的中文实时翻成外语显示在上方。")
-        hint.setFont(font_ui(9))
-        hint.setStyleSheet(f"color: {TEXT_2};")
-        hint.setWordWrap(True)
-        v.addWidget(hint)
+        self.voice_hint = QLabel("麦克风（★ 为系统默认）。开始后按住 F8 说话，松开自动复制外语。")
+        self.voice_hint.setFont(font_ui(9))
+        self.voice_hint.setStyleSheet(f"color: {TEXT_2};")
+        self.voice_hint.setWordWrap(True)
+        v.addWidget(self.voice_hint)
         self.voice_mic_note = QLabel("")
         self.voice_mic_note.setFont(font_ui(9))
         self.voice_mic_note.setStyleSheet(f"color: {TEXT_3};")
@@ -904,6 +928,13 @@ class MainWindow(QMainWindow):
         nv.setContentsMargins(0, 4, 0, 10)
         nv.addWidget(self.voice_mic_note2)
         cv.addLayout(nv)
+        cv.addWidget(self._divider())
+        self.voice_mode_seg2 = Segmented(["按住说话", "常开翻译"], index=0 if self._voice_input_mode() == "ptt" else 1)
+        self.voice_mode_seg2.setToolTip("按住说话：连接常驻，按住触发键才发送音频，松开把这段外语复制到剪贴板；常开：一直采集并翻译")
+        self.btn_ptt_key = Btn(self._ptt_key_name(), "standard", height=30, padx=12)
+        self.btn_ptt_key.setToolTip("点击后按下新的触发键（Esc 取消）；全局生效，游戏窗口在前台也能用")
+        cv.addWidget(self._row("触发方式", "按住说话：按住触发键才翻译，松开复制外语；常开：一直翻译",
+                               [self.voice_mode_seg2, self.btn_ptt_key]))
         cv.addWidget(self._divider())
         self.voice_info_out = QLabel("独立悬浮窗 · 外语文字")
         self.voice_info_out.setFont(font_ui(9))
@@ -1589,6 +1620,7 @@ class MainWindow(QMainWindow):
             seg.setCurrentIndex(self._scene_index())
         self._sync_voice_lang()
         self._reload_devices()
+        self._sync_voice_mode()
         # 字幕记录页首次进入时再建列表（_history_dirty 初始 True，进 04 页会刷新），
         # 避免启动时在隐藏页上渲染几百个条目拖慢启动
 
@@ -1728,6 +1760,30 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event):  # noqa: N802
         et = event.type()
+        if self._capturing_ptt:
+            if et == QEvent.Type.KeyPress:
+                if event.isAutoRepeat():
+                    return True
+                if event.key() == Qt.Key.Key_Escape:
+                    self._cancel_ptt_key_capture()
+                else:
+                    vk = int(event.nativeVirtualKey() or 0)
+                    if vk:
+                        self._finish_ptt_key_capture(vk)
+                    else:
+                        self._cancel_ptt_key_capture()
+                return True
+            if et == QEvent.Type.KeyRelease:
+                return True
+            if et == QEvent.Type.MouseButtonPress:
+                btn = event.button()
+                if btn == Qt.MouseButton.BackButton:
+                    self._finish_ptt_key_capture(hotkey.MOUSE_BACK_VK)
+                elif btn == Qt.MouseButton.ForwardButton:
+                    self._finish_ptt_key_capture(hotkey.MOUSE_FWD_VK)
+                elif btn == Qt.MouseButton.LeftButton:
+                    self._cancel_ptt_key_capture()
+                return True
         combos = {getattr(self, "device_combo", None): "device",
                   getattr(self, "device_combo2", None): "device",
                   getattr(self, "voice_mic_combo", None): "voicemic",
@@ -1890,6 +1946,9 @@ class MainWindow(QMainWindow):
             if no_mic:
                 note.setText("没有找到麦克风：请检查系统录音设备，或点「刷新」重新扫描。")
                 note.setStyleSheet(f"color: {WARN};")
+            elif self._voice_input_mode() == "ptt":
+                note.setText(f"语音输入会用这个麦克风；按住 {self._ptt_key_name()} 说话，松开即把这段外语复制到剪贴板。")
+                note.setStyleSheet(f"color: {TEXT_3};")
             else:
                 note.setText("语音输入会用这个麦克风采集你说的中文。")
                 note.setStyleSheet(f"color: {TEXT_3};")
@@ -1985,6 +2044,8 @@ class MainWindow(QMainWindow):
             lambda: self._toggle_popup(self.voice_mic_combo2, self.btn_voice_mic_drop2, "voicemic"))
         self.btn_voice_mic_refresh2.clicked.connect(lambda: self._reload_devices(announce=True))
         self.voice_mic_combo2.activated.connect(self._on_voice_mic_activated)
+        self.voice_mode_seg2.changed.connect(self._on_voice_mode_changed)
+        self.btn_ptt_key.clicked.connect(self._start_ptt_key_capture)
         self.btn_sub_start.clicked.connect(self._start_sub)
         self.btn_sub_stop.clicked.connect(self._stop_sub)
         self.btn_voice_start.clicked.connect(self._start_voice)
@@ -2283,10 +2344,12 @@ class MainWindow(QMainWindow):
         )
 
     def _make_voice_capture(self, bridge):
+        gate = (lambda: bool(self._ptt_sending)) if self._voice_input_mode() == "ptt" else None
         return AudioCapture(
             self.cfg.get("voice_mic_key", ""), self.voice_q,
             on_level=lambda v, s=bridge: s.level.emit(v),
             on_error=lambda m, s=bridge: s.error.emit("麦克风采集失败：" + m),
+            gate=gate,
             fallback_kind="input",
             mute_below=self._voice_threshold(),
         )
@@ -2395,7 +2458,13 @@ class MainWindow(QMainWindow):
         self.v_latency.setVisible(True)
         self._start_voice_session()
         self._set_voice_status("connecting", "连接中…")
-        self.overlay_v.set_placeholder("待命")
+        self._ptt_reset_state()
+        self.overlay_v.set_placeholder(self._voice_placeholder_text())
+        if self._voice_input_mode() == "ptt":
+            self._ptt_was_down = bool(hotkey.is_down(self._ptt_vk()))
+            self._ptt_timer.start()
+        else:
+            self._ptt_timer.stop()
         self.timer.start()
         self._set_running_ui()
         self._refresh_overlay()
@@ -2405,6 +2474,8 @@ class MainWindow(QMainWindow):
         if not self.voice_running:
             return
         self.voice_running = False
+        self._ptt_timer.stop()
+        self._ptt_reset_state()
         self._stop_voice_session()
         self._voice_t0 = None
         log.info("voice stop")
@@ -2513,7 +2584,8 @@ class MainWindow(QMainWindow):
             w.setEnabled(not sub)
         for w in (self.voice_lang_seg, self.voice_lang_seg2,
                   self.voice_mic_combo, self.btn_voice_mic_drop, self.btn_voice_mic_refresh,
-                  self.voice_mic_combo2, self.btn_voice_mic_drop2, self.btn_voice_mic_refresh2):
+                  self.voice_mic_combo2, self.btn_voice_mic_drop2, self.btn_voice_mic_refresh2,
+                  self.voice_mode_seg2, self.btn_ptt_key):
             w.setEnabled(not vox)
 
     def _is_current(self):
@@ -2842,6 +2914,223 @@ class MainWindow(QMainWindow):
         self.overlay_v.set_content(
             list(self.voice_buf.dst_lines), self.voice_buf.dst_cur, self.voice_buf.src_tail())
 
+    # ================= 语音输入：触发方式 / 按住说话 =================
+    def _voice_input_mode(self):
+        m = self.cfg.get("voice_input_mode", "ptt")
+        return m if m in ("ptt", "continuous") else "ptt"
+
+    def _ptt_vk(self):
+        return hotkey.normalize_vk(self.cfg.get("ptt_key", hotkey.DEFAULT_PTT_VK))
+
+    def _ptt_key_name(self):
+        return hotkey.vk_name(self._ptt_vk())
+
+    def _voice_ready_text(self):
+        if self._voice_input_mode() == "ptt":
+            return f"已连接 · 按住 {self._ptt_key_name()} 说话"
+        return "已连接 · 麦克风常开"
+
+    def _voice_placeholder_text(self):
+        if self._voice_input_mode() == "ptt":
+            return f"按住 {self._ptt_key_name()} 说话"
+        return "待命"
+
+    def _sync_voice_mode(self):
+        """把触发方式/触发键同步到 03 页控件、首页与 03 页提示小字。"""
+        mode = self._voice_input_mode()
+        if hasattr(self, "voice_mode_seg2"):
+            self.voice_mode_seg2.blockSignals(True)
+            self.voice_mode_seg2.setCurrentIndex(0 if mode == "ptt" else 1)
+            self.voice_mode_seg2.blockSignals(False)
+        if hasattr(self, "btn_ptt_key") and not self._capturing_ptt:
+            self.btn_ptt_key.setText(self._ptt_key_name())
+            self.btn_ptt_key.setVisible(mode == "ptt")
+        if hasattr(self, "voice_hint"):
+            if mode == "ptt":
+                self.voice_hint.setText(
+                    f"麦克风（★ 为系统默认）。开始后按住 {self._ptt_key_name()} 说话，松开自动复制外语。")
+            else:
+                self.voice_hint.setText("麦克风（★ 为系统默认）。开始后常开采集，中文实时翻成外语。")
+        self._update_voice_mic_note()
+
+    def _on_voice_mode_changed(self, index):
+        if index < 0 or index >= 2 or self.voice_running:
+            self._sync_voice_mode()
+            return
+        mode = "ptt" if index == 0 else "continuous"
+        if mode == self._voice_input_mode():
+            return
+        self.cfg["voice_input_mode"] = mode
+        save_config(self.cfg)
+        log.info("voice_input_mode -> %s", mode)
+        self._sync_voice_mode()
+
+    def _start_ptt_key_capture(self):
+        if self.voice_running or self._capturing_ptt:
+            return
+        self._capturing_ptt = True
+        self.btn_ptt_key.setText("请按新按键…")
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        self.btn_ptt_key.setFocus()
+
+    def _cancel_ptt_key_capture(self):
+        if not self._capturing_ptt:
+            return
+        self._capturing_ptt = False
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        if hasattr(self, "btn_ptt_key"):
+            self.btn_ptt_key.setText(self._ptt_key_name())
+
+    def _finish_ptt_key_capture(self, vk):
+        self._capturing_ptt = False
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        vk = hotkey.normalize_vk(vk)
+        self.cfg["ptt_key"] = vk
+        save_config(self.cfg)
+        log.info("ptt_key -> %s (%d)", hotkey.vk_name(vk), vk)
+        self._sync_voice_mode()
+
+    def _ptt_reset_state(self):
+        self._ptt_down = False
+        self._ptt_sending = False
+        self._ptt_was_down = False
+        self._ptt_pending = False
+        self._ptt_got_output = False
+        self._ptt_got_target = False
+        self._ptt_release_at = 0.0
+        self._ptt_last_output_at = 0.0
+        self._ptt_last_target_at = 0.0
+        if hasattr(self, "_ptt_finish_timer"):
+            self._ptt_finish_timer.stop()
+            self._ptt_status_timer.stop()
+
+    def _ptt_abort_pending(self):
+        self._ptt_down = False
+        self._ptt_sending = False
+        self._ptt_was_down = False
+        self._ptt_pending = False
+        self._ptt_got_output = False
+        self._ptt_got_target = False
+        if hasattr(self, "_ptt_finish_timer"):
+            self._ptt_finish_timer.stop()
+            self._ptt_status_timer.stop()
+
+    def _ptt_note_output(self, is_target=False):
+        if not (self._ptt_down or self._ptt_pending):
+            return
+        now = time.time()
+        self._ptt_got_output = True
+        self._ptt_last_output_at = now
+        if is_target:
+            self._ptt_got_target = True
+            self._ptt_last_target_at = now
+
+    def _poll_ptt_key(self):
+        if not self.voice_running or self._voice_input_mode() != "ptt" or self._capturing_ptt:
+            self._ptt_was_down = False
+            return
+        down = bool(hotkey.is_down(self._ptt_vk()))
+        if down and not self._ptt_was_down:
+            self._ptt_press()
+        elif not down and self._ptt_was_down:
+            self._ptt_release()
+        self._ptt_was_down = down
+
+    def _ptt_press(self):
+        if not self.voice_running or self._voice_input_mode() != "ptt" or self._ptt_down:
+            return
+        if self._ptt_pending:
+            self._finish_ptt_copy(from_new_press=True)   # 上一段还没收尾先复制掉
+        self._ptt_status_timer.stop()
+        self.voice_buf.clear_visible()
+        self.overlay_v.set_placeholder("正在听…")
+        self._refresh_overlay()
+        self._ptt_down = True
+        self._ptt_sending = True
+        self._ptt_pending = False
+        self._ptt_got_output = False
+        self._ptt_got_target = False
+        self._ptt_release_at = 0.0
+        self._ptt_last_output_at = time.time()
+        self._ptt_last_target_at = 0.0
+        self._ptt_finish_timer.stop()
+        if self._voice_state[0] == "ready":
+            self._set_voice_status("ready", "正在听…（松开复制）")
+        log.info("ptt press key=%s", self._ptt_key_name())
+
+    def _ptt_release(self):
+        if not self._ptt_down:
+            return
+        self._ptt_down = False
+        self._ptt_sending = False
+        now = time.time()
+        self._ptt_pending = True
+        self._ptt_release_at = now
+        self._ptt_last_output_at = now
+        self._ptt_finish_timer.start()
+        try:
+            if self._voice_client is not None:
+                self._voice_client.send_audio_end()
+        except Exception:
+            pass
+        if self._voice_state[0] == "ready":
+            self._set_voice_status("ready", "翻译中…")
+        self.overlay_v.set_placeholder("翻译中…")
+        log.info("ptt release")
+
+    def _check_ptt_finish(self):
+        if not self._ptt_pending:
+            self._ptt_finish_timer.stop()
+            return
+        now = time.time()
+        since = now - self._ptt_release_at
+        if self._ptt_got_target:
+            done = since >= 0.35 and (now - self._ptt_last_target_at) >= 0.65
+        elif self._ptt_got_output:
+            done = since >= 1.5 and (now - self._ptt_last_output_at) >= 0.65
+        else:
+            done = since >= 3.0
+        if since >= 6.0:
+            done = True
+        if done:
+            self._finish_ptt_copy()
+
+    def _finish_ptt_copy(self, from_new_press=False):
+        if not self._ptt_pending:
+            return
+        self._ptt_pending = False
+        self._ptt_sending = False
+        self._ptt_finish_timer.stop()
+        self.voice_buf.finalize()
+        text = "\n".join(t for t in self.voice_buf.dst_lines if t).strip()
+        self._refresh_overlay()
+        self.overlay_v.set_placeholder(self._voice_placeholder_text())
+        if text:
+            ok = False
+            try:
+                QApplication.clipboard().setText(text)
+                ok = True
+            except Exception:
+                pass
+            msg = f"已复制到剪贴板（{len(text)} 字）" if ok else "写入剪贴板失败"
+        else:
+            msg = "没有识别到外语译文，剪贴板未改动"
+        log.info("ptt finish: %s", msg)
+        if not from_new_press and self.voice_running and self._voice_state[0] == "ready":
+            self._set_voice_status("ready", msg)
+            self._ptt_status_timer.start()
+
+    def _restore_voice_status(self):
+        if (self.voice_running and self._voice_input_mode() == "ptt"
+                and not self._ptt_down and not self._ptt_pending and self._voice_state[0] == "ready"):
+            self._set_voice_status("ready", self._voice_ready_text())
+
     # ================= 语音输入（说中文 → 外语译文显示在屏幕上） =================
     def _voice_lang_index(self):
         cur = self.cfg.get("voice_target", "ja-JP")
@@ -2917,18 +3206,22 @@ class MainWindow(QMainWindow):
         if s == "connecting":
             self._set_voice_status("connecting", "连接中…")
         elif s == "ready":
-            self._set_voice_status("ready", "已连接 · 麦克风常开")
+            text = ("正在听…（松开复制）"
+                    if (self._voice_input_mode() == "ptt" and self._ptt_down) else self._voice_ready_text())
+            self._set_voice_status("ready", text)
         elif s == "reconnecting":
             self._set_voice_status("reconnecting", "重连中…")
             self.v_latency.setText("—")
             self.v_latency.setStyleSheet(f"color: {TEXT_3};")
         elif s == "error":
+            self._ptt_abort_pending()
             self.voice_buf.reset()
             self.overlay_v.set_content([], "", "")
             self.overlay_v.set_placeholder("")
             self._set_voice_status("error", "连接失败")
         elif s == "stopped":
             if self.voice_running:
+                self._ptt_abort_pending()
                 self.voice_buf.reset()
                 self.overlay_v.set_content([], "", "")
                 self.overlay_v.set_placeholder("")
@@ -2972,6 +3265,7 @@ class MainWindow(QMainWindow):
         if not self._voice_is_current():
             return
         log.warning("voice error: %s", msg)
+        self._ptt_abort_pending()
         self.voice_buf.reset()
         self.overlay_v.set_content([], "", "")
         self.overlay_v.set_placeholder("")
@@ -2983,6 +3277,7 @@ class MainWindow(QMainWindow):
         if not self._voice_is_current():
             return
         if self.voice_buf.add_source(frag):
+            self._ptt_note_output(is_target=False)
             self._refresh_overlay()
 
     def _on_voice_out(self, frag):
@@ -2990,4 +3285,5 @@ class MainWindow(QMainWindow):
         if not self._voice_is_current():
             return
         if self.voice_buf.add_target(frag):
+            self._ptt_note_output(is_target=True)
             self._refresh_overlay()

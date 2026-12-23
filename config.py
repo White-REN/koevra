@@ -156,6 +156,8 @@ DEFAULTS = {
     "prompts": {},             # 各场景各自的提示词：{"game": "...", "live": "...", "video": "..."}
     "voice_target": "ja-JP",   # 语音输入译成：ja-JP / en-US / ko-KR（显示在屏幕上）
     "voice_mic_key": "",       # 语音输入用哪个麦克风（空 = 系统默认输入）
+    "voice_input_mode": "ptt", # 中文→外语触发方式：ptt 按住说话（松开复制到剪贴板）/ continuous 常开连续翻译
+    "ptt_key": 0x77,           # 按住说话的全局触发键（Windows 虚拟键码，默认 F8=0x77）
     "voice_prompts": {},       # 各目标语言的翻译提示词
     "sub_threshold": 0,        # 字幕方向收音阈值（电平百分比 0-80，0=关闭；低于阈值不送去翻译）
     "voice_threshold": 0,      # 语音输入方向麦克风阈值（电平百分比 0-80，0=关闭）
@@ -244,6 +246,15 @@ def load_config():
         cfg[k] = styles["sub"][k]
     if cfg.get("style_target") not in ("sub", "voice"):
         cfg["style_target"] = "sub"
+
+    # 语音输入触发方式 / 触发键
+    if cfg.get("voice_input_mode") not in ("ptt", "continuous"):
+        cfg["voice_input_mode"] = "ptt"
+    try:
+        ptt_vk = int(cfg.get("ptt_key", 0x77))
+    except (TypeError, ValueError):
+        ptt_vk = 0x77
+    cfg["ptt_key"] = ptt_vk if 1 <= ptt_vk <= 254 else 0x77
 
     # 收音阈值：0-80 电平百分比，0 = 关闭（非法值回 0）
     for k in ("sub_threshold", "voice_threshold"):

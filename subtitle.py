@@ -66,6 +66,14 @@ class SubtitleBuffer:
         self.last_src = self.last_dst = self.last_update = 0.0
         self.total_dst = 0
 
+    def clear_visible(self):
+        """只清屏幕上的当前字幕/半句，不清本次会话已翻译句数（按住说话新一轮用）。"""
+        self.dst_lines.clear()
+        self.src_lines.clear()
+        self.src_cur = ""
+        self.dst_cur = ""
+        self.last_src = self.last_dst = self.last_update = 0.0
+
     # ---------- 写入 ----------
     def add_source(self, frag):
         frag = frag or ""
