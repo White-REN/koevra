@@ -22,6 +22,9 @@ log = logging.getLogger("valo")
 WS_URL = ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta."
           "GenerativeService.BidiGenerateContent?key={key}")
 
+# 延迟监测：每隔多少秒发一次 WebSocket ping（频率越高延迟数字刷新越快，1s 即可）
+PING_INTERVAL = 1.0
+
 
 class GeminiLiveClient(threading.Thread):
     def __init__(self, api_key, model, source_lang, target_lang, system_prompt, audio_queue, signals,
@@ -235,7 +238,7 @@ class GeminiLiveClient(threading.Thread):
             await ws.send(json.dumps(payload))
 
     async def _pinger(self, ws):
-        """每 3 秒发一次 WebSocket ping，量出到服务器的网络往返延迟并上报（ms）。"""
+        """每隔 PING_INTERVAL 秒发一次 WebSocket ping，量出到服务器的网络往返延迟并上报（ms）。"""
         while not self._stop_evt.is_set():
             try:
                 t0 = time.perf_counter()
@@ -251,7 +254,7 @@ class GeminiLiveClient(threading.Thread):
             except Exception as e:  # noqa: BLE001
                 log.info("ping failed: %s", type(e).__name__)
                 return
-            await asyncio.sleep(3.0)
+            await asyncio.sleep(PING_INTERVAL)
 
     async def _receiver(self, ws):
         async for raw in ws:
