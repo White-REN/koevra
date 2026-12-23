@@ -16,11 +16,7 @@ from PySide6.QtWidgets import (
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from audio_capture import (
-    GAME_VOICE_KEY, GAME_VOICE_PROCESS, AudioCapture, GameVoiceCapture,
-    game_voice_available, game_voice_component_available, list_devices, list_inputs,
-    reset_shared_pyaudio,
-)
+from audio_capture import AudioCapture, list_devices, list_inputs, reset_shared_pyaudio
 from config import (
     APP_DIR, DEFAULT_PROMPTS, SCENES, STYLE_DEFAULTS, STYLE_TARGETS, VOICE_LANGS, save_config,
 )
@@ -479,7 +475,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_refresh)
         v.addLayout(row)
 
-        hint = QLabel("游戏模式选「[游戏语音] 仅队友麦」只抓无畏契约队友语音；其他语音软件可用 VB-CABLE 分流。")
+        hint = QLabel("想只翻队友麦：装 VB-CABLE，把游戏「语音聊天 → 输出设备」设为 CABLE Input，这里选 [电脑声音] CABLE Input。")
         hint.setFont(font_ui(9))
         hint.setStyleSheet(f"color: {TEXT_2};")
         hint.setWordWrap(True)
@@ -1537,12 +1533,14 @@ class MainWindow(QMainWindow):
         cv.addWidget(self._divider())
         cv.addSpacing(10)
         cv.addWidget(self._help_block(
-            "只翻队友语音、不翻枪声",
-            "<b>游戏模式</b>：音频来源选 <b>[游戏语音] 仅队友麦</b>，直接只抓无畏契约游戏内语音"
-            "（RiotClientServices.exe），不混入枪声/脚步/音乐，不用装虚拟声卡，耳机里照常能听到队友。<br>"
-            "<b>其他语音软件（Discord / KOOK 等）</b>：装 VB-CABLE 后把语音软件的输出设备设为 <b>CABLE Input</b>，"
-            "本软件音频来源选 <b>[电脑声音] CABLE Input</b>；再在 Windows 声音设置 → 录制 → CABLE Output → "
-            "属性 → 侦听 → 勾选「侦听此设备」并选耳机。"))
+            "只翻队友语音、不翻枪声（VB-CABLE）",
+            "1. 安装 VB-CABLE 并重启一次；<br>"
+            "2. 游戏内「设置 → 音频 → 语音聊天 → 输出设备」选 <b>CABLE Input</b>（游戏主输出/耳机保持不变）；"
+            "无畏契约、守望先锋 2、堡垒之夜、英雄联盟、Discord 等支持单独选语音输出设备的都适用；<br>"
+            "3. 本软件音频来源选 <b>[电脑声音] CABLE Input</b>；<br>"
+            "4. 想自己还能听到队友：Windows 声音设置 → 录制 → <b>CABLE Output</b> → 属性 → 侦听 → "
+            "勾选「侦听此设备」并选你的耳机。<br>"
+            "CS2 / Apex / PUBG 等语音与音效混在同一进程的游戏系统无法拆分，只能整段翻译或改用 Discord 语音。"))
         cv.addSpacing(10)
         cv.addWidget(self._divider())
         cv.addSpacing(10)
@@ -1820,9 +1818,7 @@ class MainWindow(QMainWindow):
             reset_shared_pyaudio()   # 没在跑时重建 PortAudio 实例，重新枚举（热插拔）设备
         cur = (self._device_combos[0].currentData() if self._device_combos else "") or ""
         saved = self.cfg.get("device_key", "")
-        devices = list_devices(include_game_voice=self.cfg.get("scenario", "game") == "game")
-        if self.cfg.get("device_key") == GAME_VOICE_KEY and self.cfg.get("scenario", "game") != "game":
-            self.cfg["device_key"] = devices[0]["key"] if devices else ""
+        devices = list_devices()
         keys = [d["key"] for d in devices]
         sel = 0
         for pref in (cur, saved):
@@ -1851,14 +1847,7 @@ class MainWindow(QMainWindow):
         key = self._device_combos[0].currentData() or ""
         home = getattr(self, "device_note", None)
         page2 = getattr(self, "device_note2", None)
-        if key == GAME_VOICE_KEY:
-            if home is not None:
-                home.setText("当前只采集游戏内队友语音（无畏契约语音），不含枪声、脚步和音乐。")
-                home.setStyleSheet(f"color: {TEXT_3};")
-            if page2 is not None:
-                page2.setText("字幕翻译只采集游戏内队友语音（无畏契约语音），不含枪声和音乐。")
-                page2.setStyleSheet(f"color: {TEXT_3};")
-        elif key.startswith("input:"):
+        if key.startswith("input:"):
             text, color = "当前是麦克风输入：听不到电脑里播放的声音，请切回带 ★ 的 [电脑声音]。", WARN
             for note in (home, page2):
                 if note is not None:
@@ -1898,9 +1887,7 @@ class MainWindow(QMainWindow):
         self._update_device_note()
         log.info("device_key -> %s", key)
         label = self._device_combos[0].currentText() if self._device_combos else ""
-        if key == GAME_VOICE_KEY:
-            self._notify_idle("音频来源：游戏语音（仅队友麦）")
-        elif key.startswith("input:"):
+        if key.startswith("input:"):
             self._notify_idle("音频来源：麦克风输入（听不到电脑声音）")
         else:
             self._notify_idle(f"音频来源：{(label or '未选择')[:26]}")
@@ -2205,18 +2192,9 @@ class MainWindow(QMainWindow):
         self.prompt_edit.setPlainText(prompts[new])
         self.prompt_edit.blockSignals(False)
         self.cfg["system_prompt"] = prompts[new]
-        fallback = False
-        if new != "game" and self.cfg.get("device_key", "") == GAME_VOICE_KEY:
-            devs = list_devices()
-            self.cfg["device_key"] = devs[0]["key"] if devs else ""
-            fallback = True
         save_config(self.cfg)
         log.info("scenario -> %s", new)
-        self._reload_devices()   # 游戏场景才显示「[游戏语音] 仅队友麦」
-        if fallback:
-            self._notify_idle(f"使用场景已切换为{SCENES[index][1]}，音频来源已切回默认电脑声音")
-        else:
-            self._notify_idle(f"使用场景已切换为{SCENES[index][1]}，重新开始翻译后生效")
+        self._notify_idle(f"使用场景已切换为{SCENES[index][1]}，重新开始翻译后生效")
 
     def _on_overlay_moved(self, kind, x, y, w):
         kx, ky = ("voice_overlay_x", "voice_overlay_y") if kind == "voice" else ("overlay_x", "overlay_y")
@@ -2308,34 +2286,8 @@ class MainWindow(QMainWindow):
         self.cfg["system_prompt"] = self.prompt_edit.toPlainText()
         save_config(self.cfg)
 
-    def _ensure_capture_source(self):
-        """游戏语音来源需要进程捕获组件与无畏契约语音进程都在；否则给出明确提示。"""
-        key = self.cfg.get("device_key", "") or ""
-        if key != GAME_VOICE_KEY:
-            return True
-        if not game_voice_component_available():
-            QMessageBox.warning(
-                self, "缺少游戏语音组件",
-                "当前音频来源是「[游戏语音] 仅队友麦」，但进程音频捕获组件不可用。\n"
-                "请重新安装或更新本程序；也可以先把音频来源换成电脑声音 / 麦克风。")
-            return False
-        if not game_voice_available():
-            QMessageBox.warning(
-                self, "未找到游戏语音进程",
-                f"当前音频来源是「[游戏语音] 仅队友麦」，需要无畏契约语音进程\n（{GAME_VOICE_PROCESS}）在运行。\n"
-                "请先启动无畏契约并确认语音聊天已开启，或把音频来源换成电脑声音 / 麦克风。")
-            return False
-        return True
-
     def _make_capture(self):
         bridge = self._sess_sig
-        if self.cfg.get("device_key", "") == GAME_VOICE_KEY:
-            return GameVoiceCapture(
-                self.audio_q,
-                on_level=lambda v, s=bridge: s.level.emit(v),
-                on_error=lambda m, s=bridge: s.error.emit("游戏语音采集失败：" + m),
-                mute_below=self._sub_threshold(),
-            )
         return AudioCapture(
             self.cfg.get("device_key", ""), self.audio_q,
             on_level=lambda v, s=bridge: s.level.emit(v),
@@ -2362,8 +2314,6 @@ class MainWindow(QMainWindow):
         if not key:
             return False
         self._save_controls()
-        if not self._ensure_capture_source():
-            return False
         self.buf.reset()
         self.audio_q = queue.Queue(maxsize=40)
         self._capture_restart_times = []
@@ -2501,8 +2451,8 @@ class MainWindow(QMainWindow):
             return
         if not self._ensure_key():
             return
-        if not self.running and not self._start_sub():
-            return
+        if not self.running:
+            self._start_sub()
         if not self.voice_running:
             self._start_voice()
 

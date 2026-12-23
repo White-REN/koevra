@@ -74,14 +74,10 @@ def run_selftest():
         win = MainWindow(cfg, overlay, AppSignals(), icon)
         result["checks"]["window"] = [win.windowTitle(), win.width(), win.height()]
         result["checks"]["scene_items"] = list(getattr(win.scene_seg, "_items", []))
-        from audio_capture import (
-            game_voice_available, game_voice_component_available, list_devices,
-        )
+        from audio_capture import list_devices
         devices = list_devices()
         result["checks"]["audio_devices"] = len(devices)
         result["checks"]["default_device"] = devices[0]["label"] if devices else ""
-        result["checks"]["game_voice_component"] = bool(game_voice_component_available())
-        result["checks"]["game_voice_available"] = bool(game_voice_available())
         from furigana import available, segments
         segs = segments("敵一人、残りわずか。")
         result["checks"]["furigana_available"] = bool(available())

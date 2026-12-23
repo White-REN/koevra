@@ -6,11 +6,13 @@
 
 只抓「队麦」有三个层级，能不能做到只看游戏把语音放在哪：
 
-1. **进程隔离（最干净）**：语音由独立进程播放，可以用 Windows Application Loopback（进程回环）只抓它。代表：**无畏契约**（`RiotClientServices.exe`，KOEVRA 已内置）。
-2. **游戏里能单独选语音输出设备（可拆）**：把「语音输出设备」指到虚拟声卡（VB-CABLE 等），游戏音效仍走耳机，KOEVRA 只监听这个虚拟回环。代表：**守望先锋 2、堡垒之夜、英雄联盟、三角洲行动（待实机确认）**。
-3. **语音和音效在同一进程里混好（拆不开）**：进程回环拿到的是整款游戏的混音，只能整段抓；想只要队麦得改用 Discord / KOOK / Steam 好友语音等外部语音。代表：**CS2、Apex 英雄、PUBG、彩虹六号、Dota 2 的内置语音**。
+1. **进程隔离（最干净）**：语音由独立进程播放，可以用 Windows Application Loopback（进程回环）只抓它。代表：**Discord、Steam 好友语音**（音效在游戏进程、语音在语音软件进程）。
+2. **游戏里能单独选语音输出设备（可拆）**：把「语音输出设备」指到虚拟声卡（VB-CABLE 等），游戏音效仍走耳机，KOEVRA 只监听这个虚拟回环。代表：**无畏契约、守望先锋 2、堡垒之夜、英雄联盟、三角洲行动（待实机确认）**。
+3. **语音和音效在同一进程里混好（拆不开）**：进程回环拿到的是整款游戏的混音，只能整段抓；想只要队麦得改用 Discord / KOOK / Steam 好友语音等外部语音。代表：**无畏契约（当前版本实测）、CS2、Apex 英雄、PUBG、彩虹六号、Dota 2 的内置语音**。
 
 关键原理：**进程回环按「进程」切，不按「声道/音轨」切**；Windows 音量混合器也一样按应用分配，不能把一个游戏的队麦和枪声分开。所以层级 3 的游戏没有纯软件办法只取队麦。
+
+**2026-12-23 实机复核（无畏契约）**：游戏运行时 `RiotClientServices.exe` 和 5 个 `Riot Client.exe`（Electron）进程均无任何音频会话；只有 `VALORANT-Win64-Shipping.exe` 在默认输出设备（扬声器 EDIFIER W820NB）上有一条活动会话，游戏音效能和队麦混在同一条流里；`VALORANT.exe` 只是启动器。此前“RiotClientServices 播放队麦”的假设已过时，原先的 `[游戏语音] 仅队友麦` 进程回环来源已从 KOEVRA 移除。
 
 ---
 
@@ -18,10 +20,10 @@
 
 | 游戏 | 游戏进程 | 内置语音走哪 | 能单独选语音输出设备？ | 只抓队麦的方案 |
 | --- | --- | --- | --- | --- |
-| **无畏契约 VALORANT** | `VALORANT-Win64-Shipping.exe` | **`RiotClientServices.exe`（独立进程）** | 有（设置 → 音频 → 语音聊天 → 输出设备） | **KOEVRA 游戏模式「[游戏语音] 仅队友麦」**，进程回环，零配置 |
+| **无畏契约 VALORANT** | `VALORANT-Win64-Shipping.exe` | **游戏进程内混合**（实测见上） | 有（设置 → 音频 → 语音聊天 → 输出设备） | **VB-CABLE**：语音聊天输出设备 → `CABLE Input`，KOEVRA 选 `[电脑声音] CABLE Input`；进程回环对当前版本无效 |
 | **守望先锋 2** | `Overwatch.exe` | 游戏进程内；语音聊天设备可与主输出分开 | 有（选项 → 声音 → 语音聊天设备 / 播放设备） | 语音聊天设备选 `CABLE Input`，KOEVRA 选 `[电脑声音] CABLE Input`；游戏播放设备保持耳机（详见下方监听问题） |
 | **堡垒之夜 Fortnite** | `FortniteClient-Win64-Shipping.exe` | 游戏进程内 | 有（Settings → Audio → Voice Chat Output Device，与 Game Sound Output Device 分开） | 同上：Voice Chat Output Device → `CABLE Input` |
-| **英雄联盟 LoL** | `League of Legends.exe`（客户端 `LeagueClientUx.exe`） | 客户端 / 游戏内 League Voice | 客户端语音设置里可单独选输出设备（以当前客户端为准） | 语音输出 → `CABLE Input`；或按 `LeagueClientUx` / `League of Legends` 单独进程抓（实测确认） |
+| **英雄联盟 LoL** | `League of Legends.exe`（客户端 `LeagueClientUx.exe`） | 客户端 / 游戏内 League Voice | 客户端语音设置里可单独选输出设备（以当前客户端为准） | 语音输出 → `CABLE Input`（优先，稳妥） |
 | **三角洲行动** | `DeltaForceClient-Win64-Shipping.exe` | 游戏进程内 | 社区教程称「音频 → 局内语音」有输入/输出设备可选（**需实机确认**） | 若有输出设备：`CABLE Input`；否则只能整游戏抓 |
 | **CS2** | `cs2.exe` | 游戏进程内，与音效混合 | **没有**（只有 Voice Input Audio Device，没有语音输出设备） | 拆不开；只能抓整个 `cs2.exe`，或让队友改用 Discord / KOOK / Steam 语音 |
 | **Apex 英雄** | `r5apex.exe` | 游戏进程内，与音效混合 | **没有**（只有 Voice Chat Input Device） | 拆不开；外部语音软件分开路由 |
@@ -69,7 +71,7 @@
 
 1. **痛点开场（5s）**：队友英文报点听不懂；开了翻译，枪声脚步全被翻成乱七八糟的字。
 2. **一句话原理（10s）**：字幕软件听的是「谁在出声」——无畏契约的队麦由单独进程放，所以能只抓它；大部分游戏队麦和枪声混在一起，只能整段听。
-3. **实机演示（20s）**：KOEVRA 游戏模式 → 音频来源选 `[游戏语音] 仅队友麦`；画面左开枪、右说话：电平条只有说话才跳，字幕只出队友语音。字幕悬浮窗 + 中翻外按住 F8 复制到剪贴板顺带展示。
+3. **实机演示（20s）**：VB-CABLE 分流后 KOEVRA 音频来源选 `[电脑声音] CABLE Input`；画面左开枪、右说话：电平条只有说话才跳，字幕只出队友语音（注意：无畏契约当前版本队麦在游戏进程内混合，不能用进程回环，必须走语音输出设备分流）。字幕悬浮窗 + 中翻外按住 F8 复制到剪贴板顺带展示。
 4. **其他游戏怎么办（20s）**：给出三档表——守望/堡垒/LOL/三角洲（语音输出选 CABLE）｜CS2/Apex/PUBG/R6（拆不开，用 Discord 等）｜Discord/Steam（直接输出选 CABLE）。
 5. **结尾（5s）**：下载链接 / GitHub 仓库 / 提醒「仅读取音频输出，不注入不读内存」。
 
@@ -95,4 +97,4 @@
 - 三角洲行动语音设置（社区教程，输入/输出设备） —— <https://598959950@game.sohu.com/a/1049636105_122647651>
 - Windows Application Loopback（按进程树抓取，Windows 10 build 20348+）说明 —— <https://github.com/peilinok/winaudio/blob/main/README.zh-CN.md>
 - 微软 WASAPI 环回录制文档 —— <https://learn.microsoft.com/zh-cn/Windows/Win32/coreaudio/loopback-recording>
-- KOEVRA 当前实现：`audio_capture.py` 的 `GameVoiceCapture` + 开源组件 `capture-system-or-process-audio`（MIT/Apache-2.0）
+- KOEVRA 当前实现：已移除进程级 `[游戏语音] 仅队友麦` 来源与 `capture-system-or-process-audio` 依赖；统一用「[电脑声音] 设备回环 + VB-CABLE 语音输出分流」只翻队麦。

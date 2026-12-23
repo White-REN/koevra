@@ -247,6 +247,11 @@ def load_config():
     if cfg.get("style_target") not in ("sub", "voice"):
         cfg["style_target"] = "sub"
 
+    # 旧版「游戏语音 仅队友麦」进程来源已移除（当前无畏契约语音在游戏进程内混合，无法单独抓取），
+    # 旧配置若还选着它，回退到默认设备。
+    if cfg.get("device_key") == "gamevoice:riot":
+        cfg["device_key"] = ""
+
     # 语音输入触发方式 / 触发键
     if cfg.get("voice_input_mode") not in ("ptt", "continuous"):
         cfg["voice_input_mode"] = "ptt"
