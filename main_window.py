@@ -2396,8 +2396,10 @@ class MainWindow(QMainWindow):
         for ov in (self.overlay, self.overlay_v):
             ov.set_content([], "", "")
             ov.set_preview(None)
-            ov.set_placeholder("")
         self._preview_overlay = None
+        # 正在翻译的方向清空后退回「待命」；已停止的方向保持隐藏
+        self.overlay.set_placeholder("待命" if self.running else "")
+        self.overlay_v.set_placeholder("待命" if self.voice_running else "")
 
     def _preview(self):
         if self._previewing:

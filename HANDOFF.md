@@ -156,7 +156,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - 两路字幕拆成两个独立悬浮窗（`overlay` 外翻中 / `overlay_v` 中翻外）：各自宽度/透明度/字号/原文开关/位置，拖动互不影响（各记 `overlay_x/y`、`voice_overlay_x/y`）；「移动字幕」只作用于当前样式方向；修掉锁定后「按住这里拖动字幕框」提示残留在屏幕上的老问题
 - 中翻外译成日语时译文汉字上方也标假名注音（`vdst_ruby` 块，跟随 voice 样式的 `furigana` 开关；设置页中翻外方向不再禁用假名开关）
 - 02/03 页收音阈值：电平卡内加滑块（0–80%，最左「关闭」）+ 黄色刻度标记；低于阈值的音频块在 `AudioCapture` 里替换为等长静音（`_NoiseGate`，0.3s hangover 防切句尾），两路阈值独立保存、运行中拖动立即生效；电平说明低于阈值时显示「低于阈值 · 已忽略」
-- 悬浮窗待命提示：`_start_sub/_start_voice` 时给对应窗口 `set_placeholder("待命")`，第一句字幕出来自动替换；`_stop_*`、`_clear`、状态/错误回调里清空（`set_placeholder("")`）
+- 悬浮窗待命提示：`_start_sub/_start_voice` 时给对应窗口 `set_placeholder("待命")`，第一句字幕出来自动替换；`_stop_*`、状态/错误回调里清空（`set_placeholder("")`）；`_clear()` 清掉两路缓冲/内容/预览后，按运行标志把正在翻译的方向重新设为 `set_placeholder("待命")`（`self.running` → `overlay`，`self.voice_running` → `overlay_v`），已停止的方向传 `""` 保持隐藏
 - 发布前 debug 修复：托盘「显示/隐藏字幕」再显示时把待命窗口也考虑进去（`_items or _placeholder or not locked`）；字幕记录页改为首次进入 04 页时才建列表（`_load_to_ui` 不再预渲染，启动更快、`_history_dirty` 初始 True 进页即刷新）
 - 品牌更名 KOEVRA + logo（`assets/KOEVRA.png`、`app.ico`）
 - 安装包（PyInstaller onedir + Inno Setup 6，中文安装界面，`%LOCALAPPDATA%` 安装，卸载询问保留配置）
