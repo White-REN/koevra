@@ -1539,7 +1539,8 @@ class MainWindow(QMainWindow):
             seg.setCurrentIndex(self._scene_index())
         self._sync_voice_lang()
         self._reload_devices()
-        self._refresh_history_view()
+        # 字幕记录页首次进入时再建列表（_history_dirty 初始 True，进 04 页会刷新），
+        # 避免启动时在隐藏页上渲染几百个条目拖慢启动
 
     def _on_nav(self, index):
         self.stack.slide_to(index)   # 新页从下方 88px 上滑归位（300ms）
@@ -2137,7 +2138,7 @@ class MainWindow(QMainWindow):
                 ov.hide()
         else:
             for ov in ovs:
-                if ov._items or not ov.locked:
+                if ov._items or ov._placeholder or not ov.locked:
                     ov.show()
 
     def _save_all(self):

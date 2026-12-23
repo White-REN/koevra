@@ -154,6 +154,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - 两路字幕拆成两个独立悬浮窗（`overlay` 外翻中 / `overlay_v` 中翻外）：各自宽度/透明度/字号/原文开关/位置，拖动互不影响（各记 `overlay_x/y`、`voice_overlay_x/y`）；「移动字幕」只作用于当前样式方向；修掉锁定后「按住这里拖动字幕框」提示残留在屏幕上的老问题
 - 中翻外译成日语时译文汉字上方也标假名注音（`vdst_ruby` 块，跟随 voice 样式的 `furigana` 开关；设置页中翻外方向不再禁用假名开关）
 - 悬浮窗待命提示：`_start_sub/_start_voice` 时给对应窗口 `set_placeholder("待命")`，第一句字幕出来自动替换；`_stop_*`、`_clear`、状态/错误回调里清空（`set_placeholder("")`）
+- 发布前 debug 修复：托盘「显示/隐藏字幕」再显示时把待命窗口也考虑进去（`_items or _placeholder or not locked`）；字幕记录页改为首次进入 04 页时才建列表（`_load_to_ui` 不再预渲染，启动更快、`_history_dirty` 初始 True 进页即刷新）
 - 品牌更名 KOEVRA + logo（`assets/KOEVRA.png`、`app.ico`）
 - 安装包（PyInstaller onedir + Inno Setup 6，中文安装界面，`%LOCALAPPDATA%` 安装，卸载询问保留配置）
 
