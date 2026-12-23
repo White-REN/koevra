@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 SPEC = ROOT / "valo_translator.spec"
 DIST = ROOT / "dist" / "KOEVRA"
 ISS = ROOT / "installer" / "valo_translator.iss"

@@ -248,7 +248,7 @@ class MainWindow(QMainWindow):
         srow.addWidget(self.side_state)
         srow.addStretch(1)
         v.addLayout(srow)
-        ver = QLabel("v1.2.0 · GEMINI LIVE")
+        ver = QLabel("v1.3.0 · GEMINI LIVE")
         ver.setFont(font_mono(7, letter_spacing=0.5))
         ver.setStyleSheet(f"color: {TEXT_3};")
         v.addWidget(ver)
@@ -934,7 +934,7 @@ class MainWindow(QMainWindow):
         self.btn_ptt_key = Btn(self._ptt_key_name(), "standard", height=30, padx=12)
         self.btn_ptt_key.setToolTip("点击后按下新的触发键（Esc 取消）；全局生效，游戏窗口在前台也能用")
         cv.addWidget(self._row("触发方式", "按住说话：按住触发键才翻译，松开复制外语；常开：一直翻译",
-                               [self.voice_mode_seg2, self.btn_ptt_key]))
+                               [self.btn_ptt_key, self.voice_mode_seg2]))
         cv.addWidget(self._divider())
         self.voice_info_out = QLabel("独立悬浮窗 · 外语文字")
         self.voice_info_out.setFont(font_ui(9))

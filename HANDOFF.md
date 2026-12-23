@@ -1,6 +1,6 @@
 # KOEVRA 交接文档（Handoff）
 
-> 生成时间：2026-12-23 · 当前版本 **v1.2.0**（新增中翻外按住说话+剪贴板） · 项目目录 `C:\Users\r6952\Desktop\Project\valo-translator`
+> 生成时间：2026-12-23 · 当前版本 **v1.3.0**（03 页触发键按钮移到分段左侧） · 项目目录 `C:\Users\r6952\Desktop\Project\valo-translator`
 
 ---
 
@@ -24,7 +24,7 @@ C:\Users\r6952\AppData\Local\Programs\Python\Python313\python.exe app.py
 ```
 
 - 源码版配置：项目目录 `config.json`；日志：项目目录 `valo.log`
-- 安装版：`installer\output\KOEVRA-1.2.0-Setup.exe`（93.7 MB，98,277,437 字节）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
+- 安装版：`installer\output\KOEVRA-1.3.0-Setup.exe`（93.7 MB，98,277,575 字节）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
 - 隐藏自检：`KOEVRA.exe --selftest` → 写 `<数据目录>\selftest.json`（窗口标题、数据目录、场景项、音频设备数、假名注音、overlay 尺寸）
 
 ## 3. 打包
@@ -36,11 +36,11 @@ python build.py --app-only   # 只出 dist/KOEVRA
 
 需要：`pyinstaller`（已装）、Inno Setup 6（`%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`）。
 
-**改版本号要同步 4 处**：`build.py` 的 `APP_VERSION`、`installer/valo_translator.iss` 的 `AppVersion`、`main_window.py` 侧栏 `vX.Y.Z · GEMINI LIVE`、README 安装包文件名。（1.0.0 已解冻；1.1.0 为首个 GitHub Release；当前版本 1.2.0。）
+**改版本号要同步 4 处**：`build.py` 的 `APP_VERSION`、`installer/valo_translator.iss` 的 `AppVersion`、`main_window.py` 侧栏 `vX.Y.Z · GEMINI LIVE`、README 安装包文件名。（1.0.0 已解冻；1.1.0 为首个 GitHub Release；当前版本 1.3.0。）
 
 **打包踩过的坑（务必注意）**：
 
-1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.2.0 = 98,277,437 字节）和日志里的 `Successful compile`。
+1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.3.0 = 98,277,575 字节）和日志里的 `Successful compile`。
 2. 校验安装包完整性：文件末尾附近应能找到 `Inno Setup Setup Data` 标识（`data.rfind(...)` 在 size-1.5MB 左右，> 0 即完整）。
 3. 沙箱**禁止**运行安装包做静默安装测试（`/VERYSILENT` 会被安全策略拦截），只能靠 ISCC 成功 + 结构检查 + 打包版 `--selftest`；最终“双击下一步装完启动”需要用户确认。
 4. `build.py` 清理 `build/` 和 `dist/KOEVRA`，不会自动删旧安装包——打完手动删上一版 `installer/output/KOEVRA-*.exe`。
@@ -63,7 +63,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 | `ui_widgets.py` | 自绘控件 + 动效（参数对齐 Onkoku qtui/anim.py 与 widgets.py）：`Card / Btn(accent|standard|subtle|drop) / Bar / Dot / Badge / BrandMark / NavItem / Check / Segmented / AnimatedStack / SmoothScrollArea`。动画都走 `Property(float)` + `QPropertyAnimation`（16ms 级短过渡，可中途打断重定向）：Btn `hover_t` 160ms / `press_t` 90ms / `check_t` 160ms / `open_t` 160ms（箭头旋转 180°）/ `enabled_t` 160ms（可见时才动画，隐藏时直接落位）；NavItem `bar_height`/`select_progress` 300ms、`hover_progress` 200ms；Segmented `slider_pos` 160ms（胶囊在不等宽选项间插值滑动）；Check `check_t`/`hover_t` 160ms；Dot `pulse` 1600ms 循环（`set_pulse(bool)` 呼吸，最低 22% 透明度）；Bar 仍是 160ms 线性追赶，`set_threshold(v)` 在条上画黄色竖线刻度（0=不画，用于阈值位置）。`AnimatedStack.slide_to(index)` 新页从 +88px 上滑归位 300ms OutCubic，`setCurrentIndex` 不带动画，`resizeEvent` 中止动画；`SmoothScrollArea` 滚轮 180ms OutCubic 推滚动条 |
 | `assets/` | `KOEVRA.png`（品牌图/窗口图标）、`app.ico`（由 logo 生成，多尺寸） |
 | `build.py` / `valo_translator.spec` / `installer/valo_translator.iss` | 打包三件套（spec 收集 sudachidict_core/sudachipy 数据、hiddenimports `_portaudiowpatch`、排除 tkinter/google 等） |
-| `README.md` | 面向用户的使用说明（已同步到 1.2.0） |
+| `README.md` | 面向用户的使用说明（已同步到 1.3.0） |
 | `THIRD_PARTY_NOTICES.md` | 第三方组件声明：`capture-system-or-process-audio` 1.4.2（MIT OR Apache-2.0，游戏语音进程级回环）及 Rust crate 归属 |
 
 ## 5. 核心状态机（main_window.py）
