@@ -13,7 +13,7 @@ from PySide6.QtWidgets import QPushButton, QScrollArea, QStackedWidget, QWidget
 
 from theme import (
     ACCENT, ACCENT_DISABLED, ACCENT_HOVER, ACCENT_PRESSED, LAYER, LAYER_ALT,
-    RADIUS, RADIUS_CTRL, STROKE, TEXT, TEXT_2, TEXT_3, TRACK, font_mono, font_ui,
+    RADIUS, RADIUS_CTRL, STROKE, TEXT, TEXT_2, TEXT_3, TRACK, WARN, font_mono, font_ui,
 )
 
 
@@ -409,6 +409,7 @@ class Bar(QWidget):
         self.setFixedHeight(height)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._progress = 0.0
+        self._threshold = 0.0   # 阈值刻度（0~100，0=不显示）
         self._anim = QPropertyAnimation(self, b"progress", self)
         self._anim.setDuration(160)
         self._anim.setEasingCurve(QEasingCurve.Type.Linear)
@@ -429,6 +430,11 @@ class Bar(QWidget):
         self._anim.setEndValue(target)
         self._anim.start()
 
+    def set_threshold(self, value: float) -> None:
+        """在条上画一条竖直刻度标记（0 表示不画）；用于显示噪声门限位置。"""
+        self._threshold = max(0.0, min(100.0, float(value or 0)))
+        self.update()
+
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -443,9 +449,16 @@ class Bar(QWidget):
                 fill_w = h
             path = QPainterPath()
             path.addRoundedRect(QRectF(0.0, 0.0, w, h), r, r)
+            p.save()
             p.setClipPath(path)
             p.setBrush(QColor(ACCENT))
             p.drawRect(QRectF(0.0, 0.0, min(fill_w, w), h))
+            p.restore()
+        if self._threshold > 0.0 and w > 0.0:
+            x = w * (self._threshold / 100.0)
+            x = max(1.0, min(w - 1.0, x))
+            p.setBrush(QColor(WARN))
+            p.drawRoundedRect(QRectF(x - 1.0, 0.0, 2.0, h), 1.0, 1.0)
 
 
 class Dot(QWidget):

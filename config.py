@@ -157,6 +157,8 @@ DEFAULTS = {
     "voice_target": "ja-JP",   # 语音输入译成：ja-JP / en-US / ko-KR（显示在屏幕上）
     "voice_mic_key": "",       # 语音输入用哪个麦克风（空 = 系统默认输入）
     "voice_prompts": {},       # 各目标语言的翻译提示词
+    "sub_threshold": 0,        # 字幕方向收音阈值（电平百分比 0-80，0=关闭；低于阈值不送去翻译）
+    "voice_threshold": 0,      # 语音输入方向麦克风阈值（电平百分比 0-80，0=关闭）
     "history_days": 7,         # 字幕记录保留最近多少天（默认 7 天，可在 04 页改）
 }
 
@@ -242,6 +244,14 @@ def load_config():
         cfg[k] = styles["sub"][k]
     if cfg.get("style_target") not in ("sub", "voice"):
         cfg["style_target"] = "sub"
+
+    # 收音阈值：0-80 电平百分比，0 = 关闭（非法值回 0）
+    for k in ("sub_threshold", "voice_threshold"):
+        try:
+            v = int(cfg.get(k, 0))
+        except (TypeError, ValueError):
+            v = 0
+        cfg[k] = max(0, min(80, v))
 
     # 字幕记录保留天数（默认 7 天）
     try:

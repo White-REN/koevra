@@ -9,6 +9,40 @@ import pyaudiowpatch as pyaudio
 
 TARGET_RATE = 16000
 CHUNK_SAMPLES = 1600  # 100ms @ 16kHz
+GATE_HOLD_SEC = 0.30  # 低于阈值后仍放行的时间，避免把句尾轻声切掉
+
+
+def _level_percent(x):
+    """把浮点采样（-1~1）换算成 0~100 的电平百分比（-60dB~0dB 线性映射）。"""
+    rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+    db = 20.0 * np.log10(rms + 1e-9)
+    return max(0.0, min(100.0, (db + 60.0) / 60.0 * 100.0))
+
+
+class _NoiseGate:
+    """分块噪声门限：低于阈值的块替换为等长静音（保持流节拍不断流）。
+
+    阈值是电平百分比（与电平条同刻度，0=关闭）。超过阈值的块照常放行并
+    保持 0.30s 放行窗口（hangover），避免说话停顿/句尾被瞬间切掉。
+    """
+
+    def __init__(self, threshold=0.0, hold=GATE_HOLD_SEC):
+        self.threshold = max(0.0, min(100.0, float(threshold or 0)))
+        self.hold = float(hold)
+        self._open_until = 0.0
+
+    def apply(self, chunk, now=None):
+        t = float(self.threshold or 0)
+        if t <= 0.0:
+            return chunk
+        if now is None:
+            now = time.time()
+        if _level_percent(chunk) >= t:
+            self._open_until = now + self.hold
+            return chunk
+        if now < self._open_until:
+            return chunk
+        return np.zeros_like(chunk)
 
 # 整个进程共用一个 PyAudio(PortAudio) 实例：多个线程各自 new/terminate 会把别的线程正在用的
 # 音频流一起关掉（直接崩）。这里只初始化一次，活动流计数用于刷新设备时安全重建。
@@ -155,7 +189,7 @@ class _Resampler:
 
 class AudioCapture(threading.Thread):
     def __init__(self, device_key, out_queue, on_level=None, on_error=None,
-                 gate=None, fallback_kind="loopback"):
+                 gate=None, fallback_kind="loopback", mute_below=0.0):
         super().__init__(daemon=True)
         self.device_key = device_key or ""
         self.q = out_queue
@@ -163,9 +197,23 @@ class AudioCapture(threading.Thread):
         self.on_error = on_error
         self.gate = gate                  # 可选：返回 True 才把音频入队（语音输入只在听的时候入队 / 字幕通道播放译音时丢弃）
         self.fallback_kind = fallback_kind  # 设备找不到时退回：loopback=默认电脑声音，input=默认麦克风
+        self._noise_gate = _NoiseGate(mute_below)
         self._stop = threading.Event()
         self.last_data_at = 0.0   # 最近一次读到音频数据的时间（心跳，用于发现采集中断）
         self.device_name = ""
+
+    @property
+    def mute_below(self):
+        """阈值（0~100 电平百分比，0=关闭）；运行中可直接改，下一块立即生效。"""
+        return self._noise_gate.threshold
+
+    @mute_below.setter
+    def mute_below(self, value):
+        try:
+            v = float(value or 0)
+        except (TypeError, ValueError):
+            v = 0.0
+        self._noise_gate.threshold = max(0.0, min(100.0, v))
 
     def stop(self):
         self._stop.set()
@@ -230,15 +278,14 @@ class AudioCapture(threading.Thread):
                     now = time.time()
                     if now - last_level > 0.08:
                         last_level = now
-                        rms = float(np.sqrt(np.mean(x * x) + 1e-12))
-                        db = 20.0 * np.log10(rms + 1e-9)
-                        self.on_level(int(max(0, min(100, (db + 60.0) / 60.0 * 100.0))))
+                        self.on_level(int(_level_percent(x)))
                 y = resampler.process(x)
                 if y.size:
                     pending = np.concatenate((pending, y))
                     while pending.size >= CHUNK_SAMPLES:
                         chunk = pending[:CHUNK_SAMPLES]
                         pending = pending[CHUNK_SAMPLES:]
+                        chunk = self._noise_gate.apply(chunk)   # 低于阈值 → 等长静音（保持 100ms 节拍）
                         pcm = np.clip(chunk * 32767.0, -32768, 32767).astype("<i2").tobytes()
                         if self.gate is not None and not self.gate():
                             continue

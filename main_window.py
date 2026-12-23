@@ -516,8 +516,8 @@ class MainWindow(QMainWindow):
         v.addStretch(1)
         return card
 
-    def _level_card(self, tag="WASAPI · 16K"):
-        """「音频电平」卡（02 / 03 页共用）：返回 (卡片, 进度条, 百分比, 说明)。"""
+    def _level_card(self, tag="WASAPI · 16K", threshold_title="阈值", threshold=0, on_threshold=None):
+        """「音频电平」卡（02 / 03 页共用）：返回 (卡片, 进度条, 百分比, 说明, 阈值滑块, 阈值数值)。"""
         card = Card()
         v = QVBoxLayout(card)
         v.setContentsMargins(18, 14, 18, 14)
@@ -550,7 +550,48 @@ class MainWindow(QMainWindow):
         cap.setFont(font_ui(9))
         cap.setStyleSheet(f"color: {TEXT_3};")
         v.addWidget(cap)
-        return card, bar, pct, cap
+
+        # 阈值（噪声门限）：低于这个电平的声音会被替换成静音，不送去翻译；0 = 关闭
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
+        tl = QLabel(threshold_title)
+        tl.setFont(font_ui(9))
+        tl.setStyleSheet(f"color: {TEXT_2};")
+        sl = QSlider(Qt.Orientation.Horizontal)
+        sl.setRange(0, 80)
+        sl.setSingleStep(1)
+        sl.setPageStep(5)
+        sl.setValue(int(threshold or 0))
+        sl.setToolTip("低于这个电平的声音不送去翻译（压掉底噪）；拖到最左 = 关闭。电平条上的黄色竖线是阈值位置")
+        val = QLabel("")
+        val.setFont(font_mono(8))
+        val.setFixedWidth(34)
+        val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        def _show_val(x):
+            x = int(x)
+            if x <= 0:
+                val.setText("关闭")
+                val.setStyleSheet(f"color: {TEXT_3};")
+            else:
+                val.setText(f"{x}%")
+                val.setStyleSheet(f"color: {WARN};")
+
+        def _changed(x):
+            x = int(x)
+            bar.set_threshold(x)
+            _show_val(x)
+            if on_threshold is not None:
+                on_threshold(x)
+
+        sl.valueChanged.connect(_changed)
+        bar.set_threshold(int(threshold or 0))
+        _show_val(int(threshold or 0))
+        trow.addWidget(tl)
+        trow.addWidget(sl, 1)
+        trow.addWidget(val)
+        v.addLayout(trow)
+        return card, bar, pct, cap, sl, val
 
     def _session_card(self):
         """「本次会话」卡（02 / 03 页共用）：返回 (卡片, 统计标签, 句数)。"""
@@ -761,7 +802,9 @@ class MainWindow(QMainWindow):
 
         grid = QHBoxLayout()
         grid.setSpacing(16)
-        lvl, self.sub_level_bar, self.sub_level_pct, self.sub_level_caption = self._level_card()
+        (lvl, self.sub_level_bar, self.sub_level_pct, self.sub_level_caption,
+         self.sub_threshold_slider, self.sub_threshold_val) = self._level_card(
+            "WASAPI · 16K", "收音阈值", self._sub_threshold(), self._on_sub_threshold)
         ses, self.sub_session_label, self.sub_session_num = self._session_card()
         grid.addWidget(lvl, 1)
         grid.addWidget(ses, 1)
@@ -869,7 +912,9 @@ class MainWindow(QMainWindow):
 
         grid = QHBoxLayout()
         grid.setSpacing(16)
-        lvl, self.v_level_bar, self.v_level_pct, self.v_level_caption = self._level_card("MIC · 16K")
+        (lvl, self.v_level_bar, self.v_level_pct, self.v_level_caption,
+         self.v_threshold_slider, self.v_threshold_val) = self._level_card(
+            "MIC · 16K", "麦克风阈值", self._voice_threshold(), self._on_voice_threshold)
         ses, self.v_session_label, self.v_session_num = self._session_card()
         grid.addWidget(lvl, 1)
         grid.addWidget(ses, 1)
@@ -2183,6 +2228,16 @@ class MainWindow(QMainWindow):
             self.cfg.get("device_key", ""), self.audio_q,
             on_level=lambda v, s=bridge: s.level.emit(v),
             on_error=lambda m, s=bridge: s.error.emit("音频采集失败：" + m),
+            mute_below=self._sub_threshold(),
+        )
+
+    def _make_voice_capture(self, bridge):
+        return AudioCapture(
+            self.cfg.get("voice_mic_key", ""), self.voice_q,
+            on_level=lambda v, s=bridge: s.level.emit(v),
+            on_error=lambda m, s=bridge: s.error.emit("麦克风采集失败：" + m),
+            fallback_kind="input",
+            mute_below=self._voice_threshold(),
         )
 
     # ---------- 字幕方向：外语 → 中文 ----------
@@ -2500,17 +2555,68 @@ class MainWindow(QMainWindow):
         self.sub_label.setToolTip(msg)
         self.status_label.setToolTip(msg)
 
+    def _sub_threshold(self):
+        try:
+            v = int(self.cfg.get("sub_threshold", 0) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        return max(0, min(80, v))
+
+    def _voice_threshold(self):
+        try:
+            v = int(self.cfg.get("voice_threshold", 0) or 0)
+        except (TypeError, ValueError):
+            v = 0
+        return max(0, min(80, v))
+
+    def _on_sub_threshold(self, v):
+        """02 页「收音阈值」：写配置并立即作用到正在采集的字幕方向音频流。"""
+        v = max(0, min(80, int(v)))
+        self.cfg["sub_threshold"] = v
+        if self.capture is not None:
+            try:
+                self.capture.mute_below = v
+            except Exception:
+                pass
+        save_config(self.cfg)
+        log.info("sub_threshold -> %d", v)
+
+    def _on_voice_threshold(self, v):
+        """03 页「麦克风阈值」：写配置并立即作用到正在采集的语音输入麦克风。"""
+        v = max(0, min(80, int(v)))
+        self.cfg["voice_threshold"] = v
+        if self._voice_capture is not None:
+            try:
+                self._voice_capture.mute_below = v
+            except Exception:
+                pass
+        save_config(self.cfg)
+        log.info("voice_threshold -> %d", v)
+
+    @staticmethod
+    def _level_caption(v, threshold):
+        """电平说明文案：阈值 > 0 时，低于阈值显示「低于阈值 · 已忽略」。"""
+        v = int(v or 0)
+        threshold = int(threshold or 0)
+        if threshold > 0:
+            if v >= threshold:
+                return "收音中", TEXT_2
+            if v > 1:
+                return "低于阈值 · 已忽略", TEXT_3
+            return "等待声音", TEXT_3
+        return ("收音中", TEXT_2) if v > 6 else ("等待声音", TEXT_3)
+
     def _on_level(self, v):
         if not self._is_current():
             return
         self._last_level = time.time()
-        active = v > 6
+        text, color = self._level_caption(v, self._sub_threshold())
         for bar, pct, cap in ((self.level_bar, self.level_pct, self.level_caption),
                               (self.sub_level_bar, self.sub_level_pct, self.sub_level_caption)):
             bar.set(v)
             pct.setText(f"{int(v)}%")
-            cap.setText("收音中" if active else "等待声音")
-            cap.setStyleSheet(f"color: {TEXT_2 if active else TEXT_3};")
+            cap.setText(text)
+            cap.setStyleSheet(f"color: {color};")
 
     def _on_latency(self, ms):
         if not self._is_current():
@@ -2626,11 +2732,7 @@ class MainWindow(QMainWindow):
             self._set_voice_status("error", "麦克风采集反复中断，请检查麦克风后重试")
             return
         bridge = self._voice_sig
-        self._voice_capture = AudioCapture(
-            self.cfg.get("voice_mic_key", ""), self.voice_q,
-            on_level=lambda v, s=bridge: s.level.emit(v),
-            on_error=lambda m, s=bridge: s.error.emit("麦克风采集失败：" + m),
-            fallback_kind="input")
+        self._voice_capture = self._make_voice_capture(bridge)
         self._voice_capture.start()
         self._set_voice_status(self._voice_state[0], "麦克风已自动重启")
 
@@ -2718,11 +2820,7 @@ class MainWindow(QMainWindow):
         self._voice_client.start()
         mic_key = self.cfg.get("voice_mic_key", "")
         log.info("voice mic: %s", mic_key or "(默认输入)")
-        self._voice_capture = AudioCapture(
-            mic_key, self.voice_q,
-            on_level=lambda v, s=bridge: s.level.emit(v),
-            on_error=lambda m, s=bridge: s.error.emit("麦克风采集失败：" + m),
-            fallback_kind="input")
+        self._voice_capture = self._make_voice_capture(bridge)
         self._voice_capture.start()
 
     def _stop_voice_session(self):
@@ -2787,11 +2885,11 @@ class MainWindow(QMainWindow):
         if not self._voice_is_current():
             return
         self._last_voice_level = time.time()
-        active = v > 6
+        text, color = self._level_caption(v, self._voice_threshold())
         self.v_level_bar.set(v)
         self.v_level_pct.setText(f"{int(v)}%")
-        self.v_level_caption.setText("收音中" if active else "等待声音")
-        self.v_level_caption.setStyleSheet(f"color: {TEXT_2 if active else TEXT_3};")
+        self.v_level_caption.setText(text)
+        self.v_level_caption.setStyleSheet(f"color: {color};")
 
     def _on_voice_error(self, msg):
         if not self._voice_is_current():
