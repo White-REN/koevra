@@ -248,7 +248,7 @@ class MainWindow(QMainWindow):
         srow.addWidget(self.side_state)
         srow.addStretch(1)
         v.addLayout(srow)
-        ver = QLabel("v1.3.0 · GEMINI LIVE")
+        ver = QLabel("v1.2.0 · GEMINI LIVE")
         ver.setFont(font_mono(7, letter_spacing=0.5))
         ver.setStyleSheet(f"color: {TEXT_3};")
         v.addWidget(ver)

@@ -43,7 +43,7 @@
 
 ## 安装与打包
 
-**直接安装**：运行 `installer/output/KOEVRA-1.3.0-Setup.exe`（约 93.7 MB）
+**直接安装**：运行 `installer/output/KOEVRA-1.2.0-Setup.exe`（约 93.7 MB）
 
 - 默认装到 `%LOCALAPPDATA%\Programs\KOEVRA`，全程不需要管理员权限；会建开始菜单快捷方式，桌面图标可选
 - 安装后首次运行，在「设置」里粘贴 API Key 并保存即可；以后升级直接覆盖安装，配置不丢
