@@ -189,6 +189,7 @@ DEFAULTS = {
     "history_days": 7,         # 字幕记录保留最近多少天（默认 7 天，可在 04 页改）
     "sub_finalizer": True,     # 外翻中：实时预览 + 整句重译替换（多一路转写 + 文本模型，失败自动回退实时）
     "finalizer_prompt": "",    # 整句重译层提示词；空 = 按场景用内置精简版（FINALIZER_PROMPTS）
+    "proxy": "",               # Gemini 连接代理：空=自动（系统代理/环境变量/本机常见端口）；direct=直连；如 http://127.0.0.1:7890
 }
 
 
@@ -313,6 +314,7 @@ def load_config():
     cfg["sub_finalizer"] = bool(cfg.get("sub_finalizer", True))
     fp = cfg.get("finalizer_prompt")
     cfg["finalizer_prompt"] = fp.strip() if isinstance(fp, str) else ""
+    cfg["proxy"] = str(cfg.get("proxy") or "").strip()
     return cfg
 
 

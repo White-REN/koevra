@@ -1542,6 +1542,26 @@ class MainWindow(QMainWindow):
         cv.addWidget(self.prompt_edit)
         return card
 
+    def _proxy_card(self):
+        card = Card()
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(18, 14, 18, 16)
+        cv.setSpacing(8)
+        hint = QLabel(
+            "访问 Gemini 的代理。留空 = 自动（读系统代理 / 环境变量，并自动探测本机 7890、7897、"
+            "10808、10809、1080 等常见代理端口，优先选能连通 Gemini 的）；也可手动填 "
+            "http://127.0.0.1:7890，填 direct 强制直连。开游戏加速器时会自动绕过被加速器接管的直连路由。"
+            "改动在下一次开始翻译 / 重连时生效。")
+        hint.setFont(font_ui(9))
+        hint.setStyleSheet(f"color: {TEXT_2};")
+        hint.setWordWrap(True)
+        cv.addWidget(hint)
+        self.proxy_edit = QLineEdit()
+        self.proxy_edit.setPlaceholderText("自动（推荐）")
+        self.proxy_edit.setClearButtonEnabled(True)
+        cv.addWidget(self.proxy_edit)
+        return card
+
     def _help_block(self, title, body):
         w = QWidget()
         v = QVBoxLayout(w)
@@ -1626,6 +1646,7 @@ class MainWindow(QMainWindow):
         bv.setSpacing(20)
 
         bv.addWidget(self._section("API 密钥", "GEMINI · AI STUDIO", self._card_key()))
+        bv.addWidget(self._section("网络代理", "NETWORK PROXY", self._proxy_card()))
         self._sec_style = self._section("字幕样式", "SUBTITLE STYLE", self._style_card())
         bv.addWidget(self._sec_style)
         bv.addWidget(self._section("术语替换", "GLOSSARY", self._glossary_card()))
@@ -1655,6 +1676,7 @@ class MainWindow(QMainWindow):
         self._reload_keys()
         self.gloss_edit.setPlainText(self.cfg.get("glossary", ""))
         self.prompt_edit.setPlainText(self.cfg.get("system_prompt", ""))
+        self.proxy_edit.setText(self.cfg.get("proxy", ""))
         self._sync_style_seg()
         self._load_style_controls()
         for seg in self._scene_segs:
@@ -2093,6 +2115,7 @@ class MainWindow(QMainWindow):
         self.btn_voice_stop.clicked.connect(self._stop_voice)
         self.gloss_edit.textChanged.connect(self._on_glossary_changed)
         self.prompt_edit.textChanged.connect(self._on_prompt_changed)
+        self.proxy_edit.editingFinished.connect(self._on_proxy_changed)
         self.overlay.geometry_changed.connect(lambda x, y, w: self._on_overlay_moved("sub", x, y, w))
         self.overlay_v.geometry_changed.connect(lambda x, y, w: self._on_overlay_moved("voice", x, y, w))
 
@@ -2221,6 +2244,16 @@ class MainWindow(QMainWindow):
             self.client.system_prompt = self.cfg["system_prompt"]
         save_config(self.cfg)
 
+    def _on_proxy_changed(self):
+        val = self.proxy_edit.text().strip()
+        if val == (self.cfg.get("proxy") or ""):
+            return
+        self.cfg["proxy"] = val
+        save_config(self.cfg)
+        import netproxy
+        netproxy.invalidate()
+        self._notify_idle("代理设置已保存，下一次开始翻译 / 重连时生效")
+
     # ---------- 使用场景（游戏 / 直播 / 视频） ----------
     def _scene_index(self):
         cur = self.cfg.get("scenario", "game")
@@ -2311,6 +2344,7 @@ class MainWindow(QMainWindow):
             self._add_or_select_key(key)
         self.cfg["glossary"] = self.gloss_edit.toPlainText()
         self.cfg["system_prompt"] = self.prompt_edit.toPlainText()
+        self.cfg["proxy"] = self.proxy_edit.text().strip()
         self.cfg.setdefault("prompts", {})[self.cfg.get("scenario", "game")] = self.cfg["system_prompt"]
         self.cfg["device_key"] = self.device_combo.currentData() or ""
         self.cfg["voice_mic_key"] = self.voice_mic_combo.currentData() or ""
@@ -2641,11 +2675,13 @@ class MainWindow(QMainWindow):
                 key, self._asr_q,
                 on_final=lambda t, b=bridge: b.asr_final.emit(t),
                 on_status=lambda s: log.info("transcribe: %s", s),
+                proxy=self.cfg.get("proxy", ""),
             )
             prompt = self._sub_finalizer_prompt()
             self._finalizer = SentenceFinalizer(
                 key, prompt + FINALIZER_SUFFIX,
                 on_result=self._make_final_result_cb(bridge),
+                proxy=self.cfg.get("proxy", ""),
             )
             self._finalizer_active = True
             log.info("sub finalizer enabled: prompt=%d chars", len(prompt))
@@ -2654,6 +2690,7 @@ class MainWindow(QMainWindow):
             key, self.cfg.get("model", "gemini-4-live-translate"),
             "auto", self.cfg.get("target_lang", "zh-CN"),
             self.cfg.get("system_prompt", ""), self.audio_q, bridge,
+            proxy=self.cfg.get("proxy", ""),
         )
         self.running = True
         self._session_t0 = time.time()
@@ -3522,7 +3559,8 @@ class MainWindow(QMainWindow):
         log.info("voice session start: target=%s key=%s", target, self._key_name())
         self._voice_client = GeminiLiveClient(
             self.cfg.get("api_key", ""), self.cfg.get("model", "gemini-4-live-translate"),
-            "zh-CN", target, prompt, self.voice_q, bridge, voice_mode=True)
+            "zh-CN", target, prompt, self.voice_q, bridge, voice_mode=True,
+            proxy=self.cfg.get("proxy", ""))
         self._voice_client.start()
         mic_key = self.cfg.get("voice_mic_key", "")
         log.info("voice mic: %s", mic_key or "(默认输入)")

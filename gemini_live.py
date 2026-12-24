@@ -17,6 +17,8 @@ import time
 
 import websockets
 
+import netproxy
+
 log = logging.getLogger("valo")
 
 WS_URL = ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta."
@@ -28,8 +30,10 @@ PING_INTERVAL = 1.0
 
 class GeminiLiveClient(threading.Thread):
     def __init__(self, api_key, model, source_lang, target_lang, system_prompt, audio_queue, signals,
-                 voice_mode=False):
+                 voice_mode=False, proxy=""):
         super().__init__(daemon=True)
+        self.proxy_cfg = proxy or ""
+        self._last_proxy = object()   # 只在代理选择变化时写日志
         self.api_key = (api_key or "").strip()
         self.model = model or "gemini-4-live-translate"
         self.source_lang = source_lang or "ja-JP"
@@ -161,11 +165,18 @@ class GeminiLiveClient(threading.Thread):
     async def _main(self):
         attempt = 0
         while not self._stop_evt.is_set():
+            proxy = None
             try:
                 self._emit_status("connecting")
+                # 显式指定代理/直连：开游戏加速器时默认路由会被接管，直连 Gemini 会一直超时
+                proxy = await asyncio.to_thread(netproxy.resolve_proxy, self.proxy_cfg)
+                if proxy != self._last_proxy:
+                    log.info("live proxy: %s", netproxy.label(proxy))
+                    self._last_proxy = proxy
                 async with websockets.connect(
                     WS_URL.format(key=self.api_key), max_size=None,
                     open_timeout=15, ping_interval=20, ping_timeout=20,
+                    proxy=proxy,
                 ) as ws:
                     self._ws = ws
                     await ws.send(json.dumps(self._build_setup(), ensure_ascii=False))
@@ -192,6 +203,7 @@ class GeminiLiveClient(threading.Thread):
             except asyncio.CancelledError:
                 break
             except Exception as e:  # noqa: BLE001
+                netproxy.invalidate(self.proxy_cfg)   # 代理可能重启/换端口，下次重新探测
                 msg = str(e)
                 low = msg.lower()
                 if "1008" in msg or "session not found" in low or "not found" in low:

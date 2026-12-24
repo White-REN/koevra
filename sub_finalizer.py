@@ -23,6 +23,8 @@ import urllib.request
 
 import websockets
 
+import netproxy
+
 log = logging.getLogger("valo")
 
 WS_URL = ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta."
@@ -80,9 +82,12 @@ class AudioFanout:
 class TranscribeLiveClient(threading.Thread):
     """gemini-3.5-transcribe-live：只负责把连续音频流切成可靠 FINAL 原文句。"""
 
-    def __init__(self, api_key, audio_queue, on_final=None, on_status=None, model=TRANSCRIBE_MODEL):
+    def __init__(self, api_key, audio_queue, on_final=None, on_status=None, model=TRANSCRIBE_MODEL,
+                 proxy=""):
         super().__init__(daemon=True, name="koevra-transcribe")
         self.api_key = (api_key or "").strip()
+        self.proxy_cfg = proxy or ""
+        self._last_proxy = object()
         self.q = audio_queue
         self.on_final = on_final      # on_final(text)
         self.on_status = on_status    # on_status("connecting"|"ready"|"reconnecting"|"stopped")
@@ -176,9 +181,14 @@ class TranscribeLiveClient(threading.Thread):
         while not self._stop_evt.is_set():
             try:
                 self._emit_status("connecting")
+                proxy = await asyncio.to_thread(netproxy.resolve_proxy, self.proxy_cfg)
+                if proxy != self._last_proxy:
+                    log.info("transcribe proxy: %s", netproxy.label(proxy))
+                    self._last_proxy = proxy
                 async with websockets.connect(
                     WS_URL.format(key=self.api_key), max_size=None,
                     open_timeout=15, ping_interval=20, ping_timeout=20,
+                    proxy=proxy,
                 ) as ws:
                     self._ws = ws
                     await ws.send(json.dumps(self._build_setup(), ensure_ascii=False))
@@ -203,6 +213,7 @@ class TranscribeLiveClient(threading.Thread):
             except asyncio.CancelledError:
                 break
             except Exception as e:  # noqa: BLE001
+                netproxy.invalidate(self.proxy_cfg)
                 msg = str(e)
                 low = msg.lower()
                 if "401" in msg or "403" in msg or "api key" in low or "unauthenticated" in low:
@@ -263,9 +274,11 @@ class SentenceFinalizer(threading.Thread):
     JOB_DEADLINE = 12.0
 
     def __init__(self, api_key, system_prompt, on_result, models=None,
-                 rate_max=RATE_MAX, rate_window=RATE_WINDOW, cooldown=COOLDOWN, timeout=6.0):
+                 rate_max=RATE_MAX, rate_window=RATE_WINDOW, cooldown=COOLDOWN, timeout=6.0,
+                 proxy=""):
         super().__init__(daemon=True, name="koevra-finalizer")
         self.api_key = (api_key or "").strip()
+        self.proxy_cfg = proxy or ""
         self.system_prompt = system_prompt or ""
         self.on_result = on_result      # on_result(seq, final_text_or_None, src_text, ok)
         self.models = list(models or FINALIZER_MODELS)
@@ -336,8 +349,15 @@ class SentenceFinalizer(threading.Thread):
         data = json.dumps(self._build_body(spec, text), ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST",
                                      headers={"Content-Type": "application/json"})
+        # 显式走选中的代理（或直连），不受加速器改写默认路由 / 系统代理开关影响
+        proxy = netproxy.resolve_proxy(self.proxy_cfg)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            if proxy:
+                opener = urllib.request.build_opener(
+                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            else:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read()
             payload = json.loads(raw.decode("utf-8"))
             cands = payload.get("candidates") or []
@@ -357,6 +377,7 @@ class SentenceFinalizer(threading.Thread):
                 pass
             return None, f"HTTP {e.code} {body}"
         except Exception as e:  # noqa: BLE001
+            netproxy.invalidate(self.proxy_cfg)
             return None, f"{type(e).__name__}: {e}"
 
     def _translate(self, text):
