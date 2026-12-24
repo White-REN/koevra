@@ -85,6 +85,30 @@ DEFAULT_VOICE_PROMPTS = {
     "ko-KR": DEFAULT_VOICE_PROMPT_KO,
 }
 
+# ---------- 外翻中「整句重译」层的精简提示词（按场景） ----------
+# 整句层拿到的是转写定稿后的完整原文句，只需整句重译；比完整同传提示词更短更省 token。
+FINALIZER_PROMPTS = {
+    "game": (
+        "你是《无畏契约》(VALORANT) 的翻译。把收到的一句完整原文翻译成简体中文，只输出译文，不要解释。"
+        "口语化、简短；否定、转折、纠正和数量对比必须完整准确。"
+        "报点用国服常用叫法：Aサイト/A site/A 사이트→A点，Bサイト/B site/B 사이트→B点，"
+        "Cサイト/C site/C 사이트→C点，Aメイン/A main/A 메인→A大道，Bメイン/B main/B 메인→B主道，"
+        "ミッド/mid/미드→中路，ヘブン/heaven→天堂，スパイク/spike/스파이크→爆能器，"
+        "設置/planting/설치→下包，解除/defusing/해체→拆包，敵一人/one enemy/적 하나→一个敌人，"
+        "ローテート/rotate/로테→转点，フラッシュ/flash/플래시→闪光，援護/cover me/엄호→掩护。"
+    ),
+    "live": (
+        "你是直播同传。把收到的一句完整原文翻译成简体中文，只输出译文，不要解释。"
+        "口语化、自然、简短，像直播字幕；保留语气词、笑声和情绪，不要把游戏术语强行套成报点；"
+        "人名、游戏名、数字、金额必须准确。"
+    ),
+    "video": (
+        "你是视频字幕翻译。把收到的一句完整原文翻译成简体中文，只输出译文，不要解释。"
+        "译文完整、通顺、易读，按意群成句，可适当补全省略的主语；人名、地名、专有名词、数字准确；"
+        "不要使用游戏报点的缩写和黑话。"
+    ),
+}
+
 SCENES = [("game", "游戏"), ("live", "直播"), ("video", "视频")]
 DEFAULT_PROMPTS = {
     "game": DEFAULT_PROMPT_GAME,
@@ -163,6 +187,8 @@ DEFAULTS = {
     "voice_threshold": 0,      # 语音输入方向麦克风阈值（电平百分比 0-80，0=关闭）
     "team_monitor_volume": 80,  # 队麦模式：把虚拟设备里的队友原声回放到耳机的音量（0-100，0=不回放）
     "history_days": 7,         # 字幕记录保留最近多少天（默认 7 天，可在 04 页改）
+    "sub_finalizer": True,     # 外翻中：实时预览 + 整句重译替换（多一路转写 + 文本模型，失败自动回退实时）
+    "finalizer_prompt": "",    # 整句重译层提示词；空 = 按场景用内置精简版（FINALIZER_PROMPTS）
 }
 
 
@@ -283,6 +309,10 @@ def load_config():
     except (TypeError, ValueError):
         days = 7
     cfg["history_days"] = max(1, min(90, days))
+    # 整句重译层：开关 + 自定义提示词（空则用按场景的精简版）
+    cfg["sub_finalizer"] = bool(cfg.get("sub_finalizer", True))
+    fp = cfg.get("finalizer_prompt")
+    cfg["finalizer_prompt"] = fp.strip() if isinstance(fp, str) else ""
     return cfg
 
 

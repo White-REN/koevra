@@ -18,13 +18,15 @@ from PySide6.QtWidgets import (
 
 from audio_capture import AudioCapture, TeamMonitor, is_team_voice_key, list_devices, list_inputs, reset_shared_pyaudio
 from config import (
-    APP_DIR, DEFAULT_PROMPTS, SCENES, STYLE_DEFAULTS, STYLE_TARGETS, VOICE_LANGS, save_config,
+    APP_DIR, DEFAULT_PROMPTS, FINALIZER_PROMPTS, SCENES, STYLE_DEFAULTS, STYLE_TARGETS,
+    VOICE_LANGS, save_config,
 )
 import hotkey
 from gemini_live import GeminiLiveClient
 from overlay import SubtitleOverlay
 from signals import AppSignals
-from subtitle import SubtitleBuffer
+from subtitle import SubtitleBuffer, tidy_japanese
+from sub_finalizer import FINALIZER_SUFFIX, AudioFanout, SentenceFinalizer, TranscribeLiveClient
 from theme import (
     ACCENT, DANGER, OK, PAGE_PAD, SIDEBAR_W, STROKE_SOFT, TEXT,
     TEXT_2, TEXT_3, WARN, font_mono, font_ui,
@@ -80,6 +82,16 @@ class MainWindow(QMainWindow):
         self.audio_q = None
         self.capture = None
         self._team_monitor = None   # 队麦模式：把虚拟设备里的队友原声回放到默认耳机
+        # 外翻中「整句重译」层（三路：实时预览 + 专用转写定稿 + 文本模型整句重译替换）
+        self._asr_client = None
+        self._finalizer = None
+        self._asr_q = None
+        self._audio_fanout = None
+        self._finalizer_active = False
+        self._sub_entries = []      # [{seq, src, live, final, status, t0}]，供悬浮窗显示
+        self._sub_live_cur = ""     # 还没被 ASR FINAL 收编的实时译文（显示为临时行）
+        self._sub_final_seq = 0
+        self._sub_done_count = 0    # 本次会话已出最终稿（含失败回退）的句数
         self.client = None
         self.running = False          # 字幕方向（外语 → 中文）是否在跑
         self.voice_running = False    # 语音输入方向（中文 → 外语）是否在跑
@@ -1556,7 +1568,8 @@ class MainWindow(QMainWindow):
             "快速开始",
             "1. 在「实时翻译」页选好使用场景（游戏/直播/视频），确认音频来源和麦克风<br>"
             "2. 在「设置」页粘贴 Gemini API Key，点「保存」<br>"
-            "3. 点「开始翻译」（或到 02 / 03 页单独启停对应方向），有人开口屏幕底部就出中文字幕"))
+            "3. 点「开始翻译」（或到 02 / 03 页单独启停对应方向），有人开口屏幕底部就出中文字幕<br>"
+            "4. 外翻中字幕会先实时逐字出现，一句说完后再用整句重译结果替换（默认开启；config.json 里 sub_finalizer 改为 false 可关闭）"))
         cv.addSpacing(10)
         cv.addWidget(self._divider())
         cv.addSpacing(10)
@@ -2331,8 +2344,9 @@ class MainWindow(QMainWindow):
     def _make_capture(self):
         bridge = self._sess_sig
         monitor = self._ensure_team_monitor()
+        out_q = self._audio_fanout if self._audio_fanout is not None else self.audio_q
         return AudioCapture(
-            self.cfg.get("device_key", ""), self.audio_q,
+            self.cfg.get("device_key", ""), out_q,
             on_level=lambda v, s=bridge: s.level.emit(v),
             on_error=lambda m, s=bridge: s.error.emit("音频采集失败：" + m),
             mute_below=self._sub_threshold(),
@@ -2431,6 +2445,163 @@ class MainWindow(QMainWindow):
             mute_below=self._voice_threshold(),
         )
 
+    # ---------- 外翻中整句重译层：显示模型 + 回调 ----------
+    def _sub_finalizer_enabled(self):
+        return bool(self.cfg.get("sub_finalizer", True))
+
+    def _sub_finalizer_prompt(self):
+        """整句层提示词：finalizer_prompt 非空用自定义；否则按当前场景取精简版。"""
+        custom = (self.cfg.get("finalizer_prompt") or "").strip()
+        if custom:
+            return custom
+        scene = self.cfg.get("scenario", "game")
+        return FINALIZER_PROMPTS.get(scene, FINALIZER_PROMPTS["game"])
+
+    @staticmethod
+    def _make_final_result_cb(bridge):
+        def _cb(seq, text, src, ok):
+            if ok and text:
+                bridge.final_ready.emit(int(seq), text, src or "")
+            else:
+                bridge.final_failed.emit(int(seq), src or "")
+        return _cb
+
+    def _reset_sub_track(self, keep_count=False):
+        self._sub_entries = []
+        self._sub_live_cur = ""
+        self._sub_final_seq = 0
+        if not keep_count:
+            self._sub_done_count = 0
+
+    def _sub_find_entry(self, seq):
+        for e in reversed(self._sub_entries):
+            if e.get("seq") == seq:
+                return e
+        return None
+
+    def _prune_sub_entries(self):
+        while len(self._sub_entries) > 24:
+            if self._sub_entries[0].get("status") == "done":
+                self._sub_entries.pop(0)
+            else:
+                break
+
+    def _sub_on_live_target(self, frag):
+        """实时译文片段：如果有等待整句结果的句子就并入它，否则作为下一句的临时预览。"""
+        frag = frag or ""
+        if not frag:
+            return
+        if self._sub_entries and self._sub_entries[-1].get("status") == "pending":
+            e = self._sub_entries[-1]
+            e["live"] = (e.get("live") or "") + frag
+            if len(e["live"]) > 1200:
+                e["live"] = e["live"][-800:]
+        else:
+            self._sub_live_cur += frag
+            if len(self._sub_live_cur) > 1200:
+                self._sub_live_cur = self._sub_live_cur[-800:]
+
+    def _sub_display(self):
+        """返回 (已定稿/较早的行列表, 当前临时行)；供 overlay.set_content 使用。"""
+        entries = list(self._sub_entries)
+        if not entries:
+            return [], self._sub_live_cur
+
+        def _disp(e):
+            return e["final"] if e.get("final") is not None else (e.get("live") or "")
+
+        lines = []
+        cur = ""
+        last_i = len(entries) - 1
+        for i, e in enumerate(entries):
+            t = _disp(e)
+            if i == last_i and e.get("status") == "pending":
+                cur = t
+            elif t.strip():
+                lines.append(t)
+        if entries[-1].get("status") == "pending":
+            if not cur.strip() and self._sub_live_cur.strip():
+                cur = self._sub_live_cur
+        elif self._sub_live_cur.strip():
+            cur = self._sub_live_cur
+        return lines, cur
+
+    def _sub_commit_entry(self, entry, text):
+        text = (text or "").strip()
+        if not text or entry.get("status") != "pending":
+            return False
+        entry["final"] = text
+        entry["status"] = "done"
+        self._sub_done_count += 1
+        applied = self._apply_glossary(text, self._glossary())
+        self._record_history("sub", applied, entry.get("src", ""))
+        log.info("sub final commit #%s (%d chars)", entry.get("seq"), len(text))
+        return True
+
+    def _sub_fallback_commit(self, entry):
+        """整句层失败/超时/被限流：沿用实时译文收尾，不让这一句消失。"""
+        if entry.get("status") != "pending":
+            return False
+        text = (entry.get("live") or "").strip()
+        if not text:
+            try:
+                self._sub_entries.remove(entry)
+            except ValueError:
+                pass
+            return False
+        log.info("sub final fallback #%s (%d chars)", entry.get("seq"), len(text))
+        return self._sub_commit_entry(entry, text)
+
+    def _on_asr_final(self, text):
+        """专用转写模型的 FINAL 原文句到达：建一个句槽并提交整句重译。"""
+        if not self._is_current() or not self._finalizer_active or not self.running:
+            return
+        text = (text or "").strip()
+        if not text or not any(ch.isalnum() for ch in text):
+            return
+        if any("\u3040" <= ch <= "\u30ff" or "\u4e00" <= ch <= "\u9fff" for ch in text):
+            text = tidy_japanese(text)
+        else:
+            text = " ".join(text.split())
+        if not text:
+            return
+        if self._sub_entries:
+            last = self._sub_entries[-1]
+            if last.get("status") == "pending" and last.get("src") == text:
+                return
+        pre = self._sub_live_cur.strip()
+        self._sub_live_cur = ""
+        self._sub_final_seq += 1
+        entry = {"seq": self._sub_final_seq, "src": text, "live": pre,
+                 "final": None, "status": "pending", "t0": time.time()}
+        self._sub_entries.append(entry)
+        self._prune_sub_entries()
+        if self._finalizer is not None:
+            self._finalizer.submit(entry["seq"], text)
+        else:
+            self._sub_fallback_commit(entry)
+        self._refresh_overlay()
+
+    def _on_sub_final_ready(self, seq, text, src):
+        if not self._is_current() or not self._finalizer_active:
+            return
+        entry = self._sub_find_entry(seq)
+        if entry is None:
+            return
+        if not self._sub_commit_entry(entry, text):
+            self._sub_fallback_commit(entry)
+        self._prune_sub_entries()
+        self._refresh_overlay()
+
+    def _on_sub_final_failed(self, seq, src):
+        if not self._is_current() or not self._finalizer_active:
+            return
+        entry = self._sub_find_entry(seq)
+        if entry is not None and entry.get("status") == "pending":
+            self._sub_fallback_commit(entry)
+        self._prune_sub_entries()
+        self._refresh_overlay()
+
     # ---------- 字幕方向：外语 → 中文 ----------
     def _start_sub(self):
         if self.running:
@@ -2440,6 +2611,12 @@ class MainWindow(QMainWindow):
             return False
         self._save_controls()
         self.buf.reset()
+        self._reset_sub_track()
+        self._finalizer = None
+        self._asr_client = None
+        self._asr_q = None
+        self._audio_fanout = None
+        self._finalizer_active = False
         self.audio_q = queue.Queue(maxsize=40)
         self._capture_restart_times = []
         bridge = AppSignals()
@@ -2453,6 +2630,25 @@ class MainWindow(QMainWindow):
         self._sess_sig = bridge
         log.info("subtitle start: key=%s device=%s model=%s scenario=%s",
                  self._key_name(), self.cfg["device_key"], self.cfg.get("model"), self.cfg.get("scenario"))
+        if self._sub_finalizer_enabled():
+            # 整句重译层：同一路音频再推给专用转写模型，FINAL 原文句交给文本模型整句重译
+            bridge.asr_final.connect(self._on_asr_final)
+            bridge.final_ready.connect(self._on_sub_final_ready)
+            bridge.final_failed.connect(self._on_sub_final_failed)
+            self._asr_q = queue.Queue(maxsize=120)
+            self._audio_fanout = AudioFanout([self.audio_q, self._asr_q])
+            self._asr_client = TranscribeLiveClient(
+                key, self._asr_q,
+                on_final=lambda t, b=bridge: b.asr_final.emit(t),
+                on_status=lambda s: log.info("transcribe: %s", s),
+            )
+            prompt = self._sub_finalizer_prompt()
+            self._finalizer = SentenceFinalizer(
+                key, prompt + FINALIZER_SUFFIX,
+                on_result=self._make_final_result_cb(bridge),
+            )
+            self._finalizer_active = True
+            log.info("sub finalizer enabled: prompt=%d chars", len(prompt))
         self.capture = self._make_capture()
         self.client = GeminiLiveClient(
             key, self.cfg.get("model", "gemini-4-live-translate"),
@@ -2467,6 +2663,10 @@ class MainWindow(QMainWindow):
         self.latency_label.setVisible(True)
         self.sub_latency.setVisible(True)
         self._set_running_ui()
+        if self._asr_client is not None:
+            self._asr_client.start()
+        if self._finalizer is not None:
+            self._finalizer.start()
         self.capture.start()
         self.client.start()
         self.timer.start()
@@ -2491,6 +2691,18 @@ class MainWindow(QMainWindow):
             pass
         self.client = None
         self.capture = None
+        for obj in (self._finalizer, self._asr_client):
+            try:
+                if obj is not None:
+                    obj.stop()
+            except Exception:
+                pass
+        self._finalizer = None
+        self._asr_client = None
+        self._finalizer_active = False
+        self._audio_fanout = None
+        self._asr_q = None
+        self._reset_sub_track()
         self._stop_team_monitor()
         self.audio_q = None
         self._sess_sig = None
@@ -2595,6 +2807,7 @@ class MainWindow(QMainWindow):
         keep_totals：要保留会话句数统计的方向（停止某一路时另一路仍在运行，不清它的计数）。
         """
         sub_total = self.buf.total_dst if "sub" in keep_totals else None
+        sub_done = self._sub_done_count if "sub" in keep_totals else 0
         voice_total = self.voice_buf.total_dst if "voice" in keep_totals else None
         self.buf.reset()
         self.voice_buf.reset()
@@ -2602,6 +2815,10 @@ class MainWindow(QMainWindow):
             self.buf.total_dst = sub_total
         if voice_total is not None:
             self.voice_buf.total_dst = voice_total
+        self._sub_entries = []
+        self._sub_live_cur = ""
+        self._sub_final_seq = 0
+        self._sub_done_count = sub_done
         for ov in (self.overlay, self.overlay_v):
             ov.set_content([], "", "")
             ov.set_preview(None)
@@ -2747,6 +2964,8 @@ class MainWindow(QMainWindow):
         elif s == "error":
             self._stop_team_monitor()
             self.buf.reset()
+            if self._finalizer_active:
+                self._reset_sub_track()
             self.overlay.set_content([], "", "")
             self.overlay.set_placeholder("")
             self._set_status("error", "连接失败")
@@ -2754,6 +2973,8 @@ class MainWindow(QMainWindow):
             if self.running:
                 self._stop_team_monitor()
                 self.buf.reset()
+                if self._finalizer_active:
+                    self._reset_sub_track()
                 self.overlay.set_content([], "", "")
                 self.overlay.set_placeholder("")
                 self._set_status("idle", "已停止")
@@ -2775,6 +2996,8 @@ class MainWindow(QMainWindow):
         log.warning("error: %s", msg)
         self._stop_team_monitor()
         self.buf.reset()
+        if self._finalizer_active:
+            self._reset_sub_track()
         self.overlay.set_content([], "", "")
         self.overlay.set_placeholder("")
         self._set_status("error", msg[:60])
@@ -2868,6 +3091,10 @@ class MainWindow(QMainWindow):
     def _on_target(self, frag):
         if not self._is_current():
             return
+        if self._finalizer_active:
+            self._sub_on_live_target(frag)
+            self._refresh_overlay()
+            return
         if self.buf.add_target(frag):
             self._refresh_overlay()
 
@@ -2875,6 +3102,15 @@ class MainWindow(QMainWindow):
         changed = self.buf.tick()
         if self.voice_buf.tick():
             changed = True
+        if self._finalizer_active and self.running:
+            # 整句层兜底：回调迟迟不来（线程异常等）也不能让实时译文卡在 pending
+            now = time.time()
+            for e in list(self._sub_entries):
+                if e.get("status") == "pending" and now - float(e.get("t0", now)) > 15.0:
+                    if self._sub_fallback_commit(e):
+                        changed = True
+            if changed:
+                self._prune_sub_entries()
         if changed:
             self._refresh_overlay()
         # 电平条回落
@@ -2907,7 +3143,7 @@ class MainWindow(QMainWindow):
                 self._restart_voice_capture()
         # 字幕方向会话统计
         if self.running and self._session_t0:
-            n = int(self.buf.total_dst)
+            n = int(self._sub_done_count if self._finalizer_active else self.buf.total_dst)
             elapsed = int(time.time() - self._session_t0)
             txt = f"已翻译 {n} 句 · {elapsed // 60:02d}:{elapsed % 60:02d}"
             self.session_label.setText(txt)
@@ -2988,9 +3224,15 @@ class MainWindow(QMainWindow):
         if self._previewing:
             return
         pairs = self._glossary()
-        lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines]
-        dst_cur = self._apply_glossary(self.buf.dst_cur, pairs)
-        self.overlay.set_content(lines, dst_cur, self.buf.src_tail())
+        if self._finalizer_active:
+            lines, cur = self._sub_display()
+            lines = [self._apply_glossary(x, pairs) for x in lines]
+            cur = self._apply_glossary(cur, pairs)
+            self.overlay.set_content(lines, cur, self.buf.src_tail())
+        else:
+            lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines]
+            dst_cur = self._apply_glossary(self.buf.dst_cur, pairs)
+            self.overlay.set_content(lines, dst_cur, self.buf.src_tail())
         # 中翻外走独立悬浮窗：外语译文大字 + 中文原话小字
         self.overlay_v.set_content(
             list(self.voice_buf.dst_lines), self.voice_buf.dst_cur, self.voice_buf.src_tail())
