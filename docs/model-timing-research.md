@@ -155,35 +155,25 @@
 
 **当前建议**：轻量两层（只靠 live-translate 的 inputTranscription）不要上；如果想要，就按三路版做，先确认免费配额够不够。
 
-## 8. 其他替换方案实测（2026-12-24）
+## 8. 整句重译层的文本模型选型 / 轮换（2026-12-24 实测）
 
-### A. 纯两段式：`gemini-3.5-transcribe-live`（定稿）+ `gemini-3.1-flash-lite`（文本翻译）
+同一套提示词与 3 句测试原文（否定句、自纠句、句末否定句），经本机代理实测：
 
-不跑 live-translate，只用 1 条转写 Live 会话 + 文本模型：
-
-| 音频 | 转写 FINAL（相对说话开始） | flash-lite 中文最终稿（相对说话开始） | 结果 |
+| 模型 | 可用参数 | 3 句译文质量 | 预热后耗时 |
 |---|---|---|---|
-| ja_garden | +4.64s `Aサイトに敵が 1人だけじゃなくて 3人いる。`（之后 `気をつけて。` +6.38s） | +7.03s `A点不止一个人，有三个敌人。` / +8.71s `小心。`（该轮 LLM 2.3s，网络偏慢） | 正确完整 |
-| ja_neg | +4.84s `ミットのスパイク、まだ解除されてないよ。`（尾词完整） | 整句重译 `中路的爆能器还没拆。` | 正确（「ミッド」听成「ミット」的小误差） |
-| en_self | +2.94s `There's one enemy at A.` / +5.37s `Oh wait, there are two at B.` | +4.10s `A点有一个敌人。` / +9.91s `等等，B点有两个。`（LLM 抖动 1.16s / 4.55s） | 正确，B 点没丢 |
-| ja_tactical | +7.98s（语音结束 6.50s，+1.48s）整段两句 | +8.93s（语音结束 +2.43s，LLM 0.96s）`A点有两个敌人，正在下包。从B主道绕过来掩护我。` | 完整准确，优于 live 的「绕过去」 |
+| `gemini-3.1-flash-lite`（主力） | `thinkingBudget: 0` | 3/3 正确（"不止一个人，有三个敌人" / "从B主道过来了，不对，是A大道" / "中路爆能器还没拆"） | 0.94–1.06 s |
+| `gemini-3.1-flash-lite-preview` | `thinkingBudget: 0` | 3/3 正确 | **0.67–0.91 s** |
+| `gemini-flash-lite-latest` | `thinkingLevel: "MINIMAL"`（budget 0 报 400） | 3/3 正确 | 1.3–3.5 s |
+| `gemini-3.5-flash-lite` | `thinkingLevel: "MINIMAL"`（budget 0 报 400） | 3/3 正确 | 1.6–2.5 s |
+| `gemini-3-flash-preview` | `thinkingBudget: 0` | 3/3 基本正确 | 1.2–4.6 s（抖动大） |
+| `gemini-3.8-flash` / `gemini-3.5-flash` / `gemini-flash-latest` | LOW/none 等 | — | 超时或 503，不适合实时尾句 |
+| `gemini-2.5-flash-lite` / `gemini-2.5-flash` | — | — | 404，已不再对新用户开放 |
 
-- 质量：四句全部正确完整，转写不再切碎/漏尾词。
-- 延迟：FINAL 约在句末后 **0.5–1.5 s**；flash-lite 正常 **0.7–1.2 s**（网络抖动时 2.3 / 4.5 s）→ 中文整句通常落在句末后 **1.5–2.5 s**。短句（2 s 报点）大约说话开始后 3.5 s 出；长句（7.3 s）约 8.9 s 出完，比 live 完整句只慢 ~0.6 s。
-- 代价：没有中文实时预览（只有原文 interim 可显示）；用 1 条 Live 会话 + 文本模型，比三路省 1 条 live-translate 会话与带宽，免费 TPM 很宽裕；flash-lite 的免费 RPM/RPD 仍是唯一瓶颈。
-- 无法从 live-translate 中途切回：两套是独立流水线，换成 A 就等于去掉实时翻译、改成「原文 interim + 句末整句中译」。
+**建议**：按"主力 + 降级备用"轮换（限额是按模型计，不是按 Key 计；以 AI Studio 限速页各模型实际额度为准）：
 
-### B. 轮次式对话模型：`gemini-4-live` + 翻译提示词（VAD silence 500ms）
+1. `gemini-3.1-flash-lite`（默认）
+2. `gemini-3.1-flash-lite-preview`（429/503 时切，速度同档；预览版额度通常更严）
+3. `gemini-flash-lite-latest` 或 `gemini-3.5-flash-lite`（均用 `thinkingLevel: MINIMAL`，慢 1–2 s，但实时预览还在，能接受晚替换）
+4. `gemini-3-flash-preview`（最后的应急，抖动大）
 
-| 音频 | 输出转写 | 问题 |
-|---|---|---|
-| ja_garden | `A点不只一个敌人，小心点。` | 漏翻「三个人」 |
-| ja_neg | （空） | 没有输出译文 |
-| en_self | `A点有一个敌人。不对，B点有两个敌人。` | 正常，句末后 1.5–2.5 s |
-| ja_tactical | `A点有两个敌人，从B主道绕后掩护我。` | 漏翻「正在下包」 |
-
-`gemini-4-live` 是助手型模型不是同传流水线，会擅自省略/概括，不能用来做忠实字幕翻译
-
-### C. 外部竞品（仅参考）
-
-Google 官方评测 PDF 里的对手：Qwen 3.8 LiveTranslate 翻译质量略高（AutoMQM 0.66 vs 0.64）但起始延迟 3.41s / YAAL 6.96s，明显慢于 Gemini 4 Live Translate 的 1.83s / 4.81s；OpenAI GPT-Realtime-Translate 质量 0.53、起始 2.72s；GPT-Live-1 起始 6.23s。属于别家 API，需要另接 Key/网络，这里未实测。
+轮换逻辑：按请求错误码 (429/503/超时) 切下一个；命中的模型冷却 60 s 再试；全部失败就跳过本次整句替换，保留实时译文；即使轮换也建议前置限流（≤12 次/分钟、相邻短句合并）避免同时打爆多个模型。
