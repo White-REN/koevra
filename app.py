@@ -111,6 +111,14 @@ def main():
     app.setWindowIcon(icon)
 
     cfg = load_config()
+    # 后台预热到 Gemini 的代理长连接（中翻外按住说话首次也能直接复用 TLS）
+    try:
+        import threading
+        from ptt_translator import warmup_connection
+        threading.Thread(target=warmup_connection, args=(cfg.get("proxy", ""),),
+                         daemon=True, name="koevra-warm").start()
+    except Exception:
+        pass
     signals = AppSignals()
     overlay = SubtitleOverlay(cfg)
     win = MainWindow(cfg, overlay, signals, icon)

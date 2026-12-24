@@ -167,7 +167,7 @@ class MainWindow(QMainWindow):
 
         # 按住说话：Raw Input 后台监听 + 轮询兜底，松开后等译文收尾再写剪贴板
         self._ptt_timer = QTimer(self)
-        self._ptt_timer.setInterval(35)
+        self._ptt_timer.setInterval(25)
         self._ptt_timer.timeout.connect(self._poll_ptt_key)
         self._ptt_finish_timer = QTimer(self)
         self._ptt_finish_timer.setInterval(80)
@@ -175,7 +175,7 @@ class MainWindow(QMainWindow):
         # 松开尾音窗口结束后再等 120ms 收齐采集线程最后一块音频，再提交转写
         self._ptt_collect_timer = QTimer(self)
         self._ptt_collect_timer.setSingleShot(True)
-        self._ptt_collect_timer.setInterval(120)
+        self._ptt_collect_timer.setInterval(70)
         self._ptt_collect_timer.timeout.connect(self._ptt_send_recorded)
         self._ptt_status_timer = QTimer(self)
         self._ptt_status_timer.setSingleShot(True)
@@ -2287,6 +2287,11 @@ class MainWindow(QMainWindow):
         save_config(self.cfg)
         import netproxy
         netproxy.invalidate()
+        try:
+            from ptt_translator import HTTP_POOL
+            HTTP_POOL.drop_all()
+        except Exception:
+            pass
         self._notify_idle("代理设置已保存，下一次开始翻译 / 重连时生效")
 
     # ---------- 使用场景（游戏 / 直播 / 视频） ----------
@@ -3558,8 +3563,8 @@ class MainWindow(QMainWindow):
             return
         self._ptt_down = False
         now = time.time()
-        # 不立刻关麦克风：再录 ~0.35s 尾音（收进句尾被切掉的半个 100ms 块）
-        self._ptt_tail_until = now + 0.35
+        # 不立刻关麦克风：再录 ~0.30s 尾音（收进句尾被切掉的半块音频 + 句末静音）
+        self._ptt_tail_until = now + 0.30
         self._ptt_pending = True
         self._ptt_release_at = now
         self._ptt_finish_timer.start()
@@ -3740,6 +3745,14 @@ class MainWindow(QMainWindow):
                  self.cfg.get("voice_mic_key", "") or "(默认输入)")
         self._voice_capture = self._make_voice_capture(bridge)
         self._voice_capture.start()
+        # 后台预热到 Gemini 的代理长连接：第一次按住说话也不用等 TLS 握手
+        try:
+            import threading
+            from ptt_translator import warmup_connection
+            threading.Thread(target=warmup_connection, args=(self.cfg.get("proxy", ""),),
+                             daemon=True, name="koevra-ptt-warm").start()
+        except Exception:
+            pass
 
     def _start_voice_session(self):
         """语音输入（常开）：麦克风收中文 → Live 翻成外语文本（只显示，不播放）。"""
