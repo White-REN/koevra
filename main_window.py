@@ -1530,10 +1530,10 @@ class MainWindow(QMainWindow):
         hint.setStyleSheet(f"color: {TEXT_2};")
         hint.setWordWrap(True)
         cv.addWidget(hint)
-        self.chk_terms = Check("启用无畏契约术语特化")
+        self.chk_terms = Check("启用无畏契约术语特化（中翻外）")
         cv.addWidget(self._row(
             "术语特化",
-            "内置特工 / 技能 / 枪械的官方中·日·英名称：加入翻译提示词、语音识别偏置词表，并校正输出里残留的英文或片假名；仅「使用场景：游戏」时生效",
+            "仅中翻外生效：内置特工 / 技能 / 枪械官方中·日·英名称，加入中翻外提示词、识别词表并校正输出；外翻中始终使用干净的原始提示词，不加术语表、不做替换；仅「使用场景：游戏」时生效",
             [self.chk_terms]))
         self.prompt_edit = QPlainTextEdit()
         self.prompt_edit.setFixedHeight(140)
@@ -2238,15 +2238,19 @@ class MainWindow(QMainWindow):
         self.cfg["valorant_terms"] = bool(on)
         save_config(self.cfg)
         self._refresh_overlay()
-        self._notify_idle("术语特化已保存，下一次开始翻译生效")
+        self._notify_idle("术语特化已保存（仅中翻外生效），下一次开始翻译生效")
 
     # ---------- 无畏契约术语特化 ----------
-    def _terms_enabled(self):
+    def _terms_enabled(self, target=None):
+        """术语特化只用于中翻外（目标语言不是中文）。
+        外翻中始终让模型吃最干净的输入：原始提示词、基础报点词表，不做名称替换。"""
+        if target in ("zh-CN", "zh"):
+            return False
         return bool(self.cfg.get("valorant_terms", True)) and self.cfg.get("scenario", "game") == "game"
 
     def _terms_prompt(self, target="zh-CN"):
-        """把内置术语表追加到给定提示词（仅游戏场景且开关打开）。"""
-        block = valorant_terms.prompt_block(target) if self._terms_enabled() else ""
+        """把内置术语表追加到给定提示词（仅中翻外、游戏场景且开关打开）。"""
+        block = valorant_terms.prompt_block(target) if self._terms_enabled(target) else ""
         return block
 
     def _prompt_with_terms(self, prompt, target="zh-CN"):
@@ -2257,9 +2261,10 @@ class MainWindow(QMainWindow):
         return (base + "\n\n" + block) if base else block
 
     def _apply_voice_terms(self, text):
-        if not text or not self._terms_enabled():
+        target = self.cfg.get("voice_target", "ja-JP")
+        if not text or not self._terms_enabled(target):
             return text
-        return valorant_terms.normalize_for_target(text, self.cfg.get("voice_target", "ja-JP"))
+        return valorant_terms.normalize_for_target(text, target)
 
     def _on_glossary_changed(self):
         self.cfg["glossary"] = self.gloss_edit.toPlainText()
@@ -2515,14 +2520,13 @@ class MainWindow(QMainWindow):
         return bool(self.cfg.get("sub_finalizer", True))
 
     def _sub_finalizer_prompt(self):
-        """整句层提示词：finalizer_prompt 非空用自定义；否则按当前场景取精简版；游戏场景追加术语特化表。"""
+        """整句层提示词：finalizer_prompt 非空用自定义；否则按当前场景取精简版。
+        外翻中不追加术语特化表，保持原始/精简提示词直接喂给模型。"""
         custom = (self.cfg.get("finalizer_prompt") or "").strip()
         if custom:
-            base = custom
-        else:
-            scene = self.cfg.get("scenario", "game")
-            base = FINALIZER_PROMPTS.get(scene, FINALIZER_PROMPTS["game"])
-        return self._prompt_with_terms(base, "zh-CN")
+            return custom
+        scene = self.cfg.get("scenario", "game")
+        return FINALIZER_PROMPTS.get(scene, FINALIZER_PROMPTS["game"])
 
     @staticmethod
     def _make_final_result_cb(bridge):
@@ -2718,7 +2722,6 @@ class MainWindow(QMainWindow):
                 on_final=lambda t, b=bridge: b.asr_final.emit(t),
                 on_status=lambda s: log.info("transcribe: %s", s),
                 proxy=self.cfg.get("proxy", ""),
-                terms_enabled=self._terms_enabled(),
             )
             prompt = self._sub_finalizer_prompt()
             self._finalizer = SentenceFinalizer(
@@ -2732,7 +2735,7 @@ class MainWindow(QMainWindow):
         self.client = GeminiLiveClient(
             key, self.cfg.get("model", "gemini-4-live-translate"),
             "auto", self.cfg.get("target_lang", "zh-CN"),
-            self._prompt_with_terms(self.cfg.get("system_prompt", ""), "zh-CN"),
+            self.cfg.get("system_prompt", ""),   # 外翻中：原样提示词，不追加术语表
             self.audio_q, bridge,
             proxy=self.cfg.get("proxy", ""),
         )
@@ -3315,10 +3318,9 @@ class MainWindow(QMainWindow):
         return self._glossary_cache or []
 
     def _apply_glossary(self, text, pairs):
+        """只应用用户在设置页配置的术语替换；外翻中不再做内置术语的名称替换。"""
         if not text:
             return text
-        if self._terms_enabled():
-            text = valorant_terms.normalize_zh(text)
         for a, b in (pairs or []):
             if a in text:
                 text = text.replace(a, b)
@@ -3603,7 +3605,7 @@ class MainWindow(QMainWindow):
             self._ptt_seq, self.cfg.get("api_key", ""), pcm, target, prompt,
             on_result=self._emit_ptt_result,
             proxy=self.cfg.get("proxy", ""),
-            terms_enabled=self._terms_enabled(),
+            terms_enabled=self._terms_enabled(target),
         )
         self._ptt_job = job
         job.start()
@@ -3757,7 +3759,7 @@ class MainWindow(QMainWindow):
         self._voice_client = GeminiLiveClient(
             self.cfg.get("api_key", ""), self.cfg.get("model", "gemini-4-live-translate"),
             "zh-CN", target, prompt, self.voice_q, bridge, voice_mode=True,
-            proxy=self.cfg.get("proxy", ""), terms_enabled=self._terms_enabled())
+            proxy=self.cfg.get("proxy", ""), terms_enabled=self._terms_enabled(target))
         self._voice_client.start()
         mic_key = self.cfg.get("voice_mic_key", "")
         log.info("voice mic: %s", mic_key or "(默认输入)")
