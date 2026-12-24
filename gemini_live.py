@@ -18,6 +18,7 @@ import time
 import websockets
 
 import netproxy
+import valorant_terms
 
 log = logging.getLogger("valo")
 
@@ -34,9 +35,10 @@ SILENCE_CHUNK = b"\x00" * 3200
 
 class GeminiLiveClient(threading.Thread):
     def __init__(self, api_key, model, source_lang, target_lang, system_prompt, audio_queue, signals,
-                 voice_mode=False, proxy=""):
+                 voice_mode=False, proxy="", terms_enabled=True):
         super().__init__(daemon=True)
         self.proxy_cfg = proxy or ""
+        self.terms_enabled = bool(terms_enabled)
         self._last_proxy = object()   # 只在代理选择变化时写日志
         self.api_key = (api_key or "").strip()
         self.model = model or "gemini-4-live-translate"
@@ -126,7 +128,11 @@ class GeminiLiveClient(threading.Thread):
                 },
             },
             # 字幕方向不指定语言，模型自动识别语种；语音输入方向说话人固定是中文
-            "inputAudioTranscription": {"languageCodes": ["zh-CN"]} if self.voice_mode else {},
+            "inputAudioTranscription": (
+                ({"languageCodes": ["zh-CN"], "customVocabulary": list(valorant_terms.asr_vocab_zh())}
+                 if self.terms_enabled else {"languageCodes": ["zh-CN"]})
+                if self.voice_mode else {}
+            ),
             "outputAudioTranscription": {},
             "contextWindowCompression": {"slidingWindow": {}, "triggerTokens": 10000},
         }

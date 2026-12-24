@@ -190,6 +190,7 @@ DEFAULTS = {
     "sub_finalizer": True,     # 外翻中：实时预览 + 整句重译替换（多一路转写 + 文本模型，失败自动回退实时）
     "finalizer_prompt": "",    # 整句重译层提示词；空 = 按场景用内置精简版（FINALIZER_PROMPTS）
     "proxy": "",               # Gemini 连接代理：空=自动（系统代理/环境变量/本机常见端口）；direct=直连；如 http://127.0.0.1:7890
+    "valorant_terms": True,    # 无畏契约术语特化：特工/技能/枪械官方中/日/英名（提示词 + 识别词表 + 输出校正）
 }
 
 
@@ -315,6 +316,7 @@ def load_config():
     fp = cfg.get("finalizer_prompt")
     cfg["finalizer_prompt"] = fp.strip() if isinstance(fp, str) else ""
     cfg["proxy"] = str(cfg.get("proxy") or "").strip()
+    cfg["valorant_terms"] = bool(cfg.get("valorant_terms", True))
     return cfg
 
 

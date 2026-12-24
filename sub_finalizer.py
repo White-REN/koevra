@@ -24,6 +24,7 @@ import urllib.request
 import websockets
 
 import netproxy
+import valorant_terms
 
 log = logging.getLogger("valo")
 
@@ -34,12 +35,25 @@ HTTP_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:gene
 TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live"
 
 # 转写模型的自定义词表：偏置无畏契约常用报点，减少「ミッド→ミット」这类误听
-ASR_CUSTOM_VOCAB = [
+BASE_ASR_VOCAB = [
     "Aサイト", "Bサイト", "Cサイト", "Aメイン", "Bメイン", "ミッド", "ヘブン",
     "スパイク", "ローテート", "フラッシュ", "援護", "設置", "解除", "敵一人",
     "A site", "B site", "C site", "A main", "B main", "mid", "heaven",
     "spike", "rotate", "flash", "cover me", "planting", "defusing",
 ]
+
+
+def _dedup(words):
+    out, seen = [], set()
+    for w in words:
+        k = w.lower()
+        if w and k not in seen:
+            seen.add(k)
+            out.append(w)
+    return out
+
+
+ASR_CUSTOM_VOCAB = _dedup(BASE_ASR_VOCAB + valorant_terms.asr_vocab())
 
 # 整句重译模型链：按顺序使用，失败的模型冷却 60 秒后才会再试。
 # think：各模型接受的思考关闭 / 最小参数（3.5-flash-lite 不接受 thinkingBudget:0）
@@ -83,10 +97,11 @@ class TranscribeLiveClient(threading.Thread):
     """gemini-3.5-transcribe-live：只负责把连续音频流切成可靠 FINAL 原文句。"""
 
     def __init__(self, api_key, audio_queue, on_final=None, on_status=None, model=TRANSCRIBE_MODEL,
-                 proxy=""):
+                 proxy="", terms_enabled=True):
         super().__init__(daemon=True, name="koevra-transcribe")
         self.api_key = (api_key or "").strip()
         self.proxy_cfg = proxy or ""
+        self.terms_enabled = bool(terms_enabled)
         self._last_proxy = object()
         self.q = audio_queue
         self.on_final = on_final      # on_final(text)
@@ -159,7 +174,8 @@ class TranscribeLiveClient(threading.Thread):
         setup = {
             "model": "models/" + self.model,
             "generationConfig": {"responseModalities": ["TEXT"]},
-            "inputAudioTranscription": {"customVocabulary": list(ASR_CUSTOM_VOCAB)},
+            "inputAudioTranscription": {
+                "customVocabulary": list(ASR_CUSTOM_VOCAB if self.terms_enabled else BASE_ASR_VOCAB)},
             "realtimeInputConfig": {"automaticActivityDetection": {
                 "silenceDurationMs": 500,
                 "prefixPaddingMs": 100,

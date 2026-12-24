@@ -34,6 +34,7 @@ from theme import (
 from ui_widgets import (
     AnimatedStack, Badge, Bar, BrandMark, Btn, Card, Check, Dot, NavItem, Segmented, SmoothScrollArea,
 )
+import valorant_terms
 
 log = logging.getLogger("valo")
 
@@ -1175,7 +1176,7 @@ class MainWindow(QMainWindow):
         self._record_history("sub", self._apply_glossary(text, self._glossary()), self.buf.src_tail())
 
     def _on_voice_line_final(self, text):
-        self._record_history("voice", text, self.voice_buf.src_tail())
+        self._record_history("voice", self._apply_voice_terms(text), self.voice_buf.src_tail())
 
     @staticmethod
     def _hist_dir_of(rec):
@@ -1538,6 +1539,11 @@ class MainWindow(QMainWindow):
         hint.setStyleSheet(f"color: {TEXT_2};")
         hint.setWordWrap(True)
         cv.addWidget(hint)
+        self.chk_terms = Check("启用无畏契约术语特化")
+        cv.addWidget(self._row(
+            "术语特化",
+            "内置特工 / 技能 / 枪械的官方中·日·英名称：加入翻译提示词、语音识别偏置词表，并校正输出里残留的英文或片假名；仅「使用场景：游戏」时生效",
+            [self.chk_terms]))
         self.prompt_edit = QPlainTextEdit()
         self.prompt_edit.setFixedHeight(140)
         cv.addWidget(self.prompt_edit)
@@ -1678,6 +1684,9 @@ class MainWindow(QMainWindow):
         self.gloss_edit.setPlainText(self.cfg.get("glossary", ""))
         self.prompt_edit.setPlainText(self.cfg.get("system_prompt", ""))
         self.proxy_edit.setText(self.cfg.get("proxy", ""))
+        self.chk_terms.blockSignals(True)
+        self.chk_terms.setChecked(bool(self.cfg.get("valorant_terms", True)))
+        self.chk_terms.blockSignals(False)
         self._sync_style_seg()
         self._load_style_controls()
         for seg in self._scene_segs:
@@ -2084,6 +2093,7 @@ class MainWindow(QMainWindow):
         self.show_key.toggled.connect(lambda _on: self._apply_key_echo())
         self.chk_src.toggled.connect(self._on_show_src)
         self.chk_furigana.toggled.connect(self._on_furigana)
+        self.chk_terms.toggled.connect(self._on_terms_changed)
         self.scene_seg.changed.connect(self._on_scene_changed)
         self.team_monitor_slider.valueChanged.connect(self._on_team_monitor_volume)
         self.scene_seg2.changed.connect(self._on_scene_changed)
@@ -2231,6 +2241,33 @@ class MainWindow(QMainWindow):
         self._style()["furigana"] = bool(on)
         self._apply_overlay_style()
         save_config(self.cfg)
+
+    def _on_terms_changed(self, on):
+        self.cfg["valorant_terms"] = bool(on)
+        save_config(self.cfg)
+        self._refresh_overlay()
+        self._notify_idle("术语特化已保存，下一次开始翻译生效")
+
+    # ---------- 无畏契约术语特化 ----------
+    def _terms_enabled(self):
+        return bool(self.cfg.get("valorant_terms", True)) and self.cfg.get("scenario", "game") == "game"
+
+    def _terms_prompt(self, target="zh-CN"):
+        """把内置术语表追加到给定提示词（仅游戏场景且开关打开）。"""
+        block = valorant_terms.prompt_block(target) if self._terms_enabled() else ""
+        return block
+
+    def _prompt_with_terms(self, prompt, target="zh-CN"):
+        base = (prompt or "").strip()
+        block = self._terms_prompt(target)
+        if not block:
+            return base
+        return (base + "\n\n" + block) if base else block
+
+    def _apply_voice_terms(self, text):
+        if not text or not self._terms_enabled():
+            return text
+        return valorant_terms.normalize_for_target(text, self.cfg.get("voice_target", "ja-JP"))
 
     def _on_glossary_changed(self):
         self.cfg["glossary"] = self.gloss_edit.toPlainText()
@@ -2486,12 +2523,14 @@ class MainWindow(QMainWindow):
         return bool(self.cfg.get("sub_finalizer", True))
 
     def _sub_finalizer_prompt(self):
-        """整句层提示词：finalizer_prompt 非空用自定义；否则按当前场景取精简版。"""
+        """整句层提示词：finalizer_prompt 非空用自定义；否则按当前场景取精简版；游戏场景追加术语特化表。"""
         custom = (self.cfg.get("finalizer_prompt") or "").strip()
         if custom:
-            return custom
-        scene = self.cfg.get("scenario", "game")
-        return FINALIZER_PROMPTS.get(scene, FINALIZER_PROMPTS["game"])
+            base = custom
+        else:
+            scene = self.cfg.get("scenario", "game")
+            base = FINALIZER_PROMPTS.get(scene, FINALIZER_PROMPTS["game"])
+        return self._prompt_with_terms(base, "zh-CN")
 
     @staticmethod
     def _make_final_result_cb(bridge):
@@ -2678,6 +2717,7 @@ class MainWindow(QMainWindow):
                 on_final=lambda t, b=bridge: b.asr_final.emit(t),
                 on_status=lambda s: log.info("transcribe: %s", s),
                 proxy=self.cfg.get("proxy", ""),
+                terms_enabled=self._terms_enabled(),
             )
             prompt = self._sub_finalizer_prompt()
             self._finalizer = SentenceFinalizer(
@@ -2691,7 +2731,8 @@ class MainWindow(QMainWindow):
         self.client = GeminiLiveClient(
             key, self.cfg.get("model", "gemini-4-live-translate"),
             "auto", self.cfg.get("target_lang", "zh-CN"),
-            self.cfg.get("system_prompt", ""), self.audio_q, bridge,
+            self._prompt_with_terms(self.cfg.get("system_prompt", ""), "zh-CN"),
+            self.audio_q, bridge,
             proxy=self.cfg.get("proxy", ""),
         )
         self.running = True
@@ -3252,9 +3293,11 @@ class MainWindow(QMainWindow):
         return self._glossary_cache or []
 
     def _apply_glossary(self, text, pairs):
-        if not text or not pairs:
+        if not text:
             return text
-        for a, b in pairs:
+        if self._terms_enabled():
+            text = valorant_terms.normalize_zh(text)
+        for a, b in (pairs or []):
             if a in text:
                 text = text.replace(a, b)
         return text
@@ -3272,9 +3315,11 @@ class MainWindow(QMainWindow):
             lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines]
             dst_cur = self._apply_glossary(self.buf.dst_cur, pairs)
             self.overlay.set_content(lines, dst_cur, self.buf.src_tail())
-        # 中翻外走独立悬浮窗：外语译文大字 + 中文原话小字
+        # 中翻外走独立悬浮窗：外语译文大字 + 中文原话小字（游戏场景做术语特化校正）
         self.overlay_v.set_content(
-            list(self.voice_buf.dst_lines), self.voice_buf.dst_cur, self.voice_buf.src_tail())
+            [self._apply_voice_terms(x) for x in self.voice_buf.dst_lines],
+            self._apply_voice_terms(self.voice_buf.dst_cur),
+            self.voice_buf.src_tail())
 
     # ================= 语音输入：触发方式 / 按住说话 =================
     def _voice_input_mode(self):
@@ -3498,6 +3543,7 @@ class MainWindow(QMainWindow):
         self._ptt_finish_timer.stop()
         self.voice_buf.finalize()
         text = "\n".join(t for t in self.voice_buf.dst_lines if t).strip()
+        text = self._apply_voice_terms(text)
         self._refresh_overlay()
         self.overlay_v.set_placeholder(self._voice_placeholder_text())
         if text:
@@ -3553,7 +3599,7 @@ class MainWindow(QMainWindow):
     def _start_voice_session(self):
         """语音输入：麦克风收中文 → 翻成外语文本（只显示，不播放）。"""
         target = self.cfg.get("voice_target", "ja-JP")
-        prompt = self.cfg.get("voice_prompts", {}).get(target, "")
+        prompt = self._prompt_with_terms(self.cfg.get("voice_prompts", {}).get(target, ""), target)
         bridge = AppSignals()
         bridge.source.connect(self._on_voice_src)
         bridge.target.connect(self._on_voice_out)
@@ -3568,7 +3614,7 @@ class MainWindow(QMainWindow):
         self._voice_client = GeminiLiveClient(
             self.cfg.get("api_key", ""), self.cfg.get("model", "gemini-4-live-translate"),
             "zh-CN", target, prompt, self.voice_q, bridge, voice_mode=True,
-            proxy=self.cfg.get("proxy", ""))
+            proxy=self.cfg.get("proxy", ""), terms_enabled=self._terms_enabled())
         self._voice_client.start()
         mic_key = self.cfg.get("voice_mic_key", "")
         log.info("voice mic: %s", mic_key or "(默认输入)")
