@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """主控制窗口：Onkoku 风格的侧边栏 + 工作台布局，配色沿用原方案。"""
 import csv
+import html
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSlider,
-    QSystemTrayIcon, QVBoxLayout, QWidget,
+    QSystemTrayIcon, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from audio_capture import AudioCapture, TeamMonitor, is_team_voice_key, list_devices, list_inputs, reset_shared_pyaudio
@@ -1069,20 +1070,16 @@ class MainWindow(QMainWindow):
         lv = QVBoxLayout(listcard)
         lv.setContentsMargins(10, 8, 10, 8)
         lv.setSpacing(0)
-        self.hist_scroll = SmoothScrollArea()
-        self.hist_scroll.setWidgetResizable(True)
-        self.hist_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.hist_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.hist_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        self.hist_scroll.viewport().setStyleSheet("background: transparent;")
-        self.hist_body = QWidget()
-        self.hist_body.setObjectName("histBody")
-        self.hist_body.setStyleSheet("QWidget#histBody { background: transparent; }")
-        self.hist_body_v = QVBoxLayout(self.hist_body)
-        self.hist_body_v.setContentsMargins(10, 2, 10, 6)
-        self.hist_body_v.setSpacing(0)
-        self.hist_scroll.setWidget(self.hist_body)
-        lv.addWidget(self.hist_scroll)
+        # 整份记录用单个 QTextBrowser 渲染 HTML：300 条列表从 ~1s 的 QLabel 布局降到 ~70ms，
+        # 翻译过程中切页 / 新记录刷新不再卡主线程
+        self.hist_view = QTextBrowser()
+        self.hist_view.setOpenExternalLinks(False)
+        self.hist_view.setFrameShape(QFrame.Shape.NoFrame)
+        self.hist_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.hist_view.setStyleSheet("QTextBrowser { background: transparent; border: none; }")
+        self.hist_view.viewport().setStyleSheet("background: transparent;")
+        self.hist_view.document().setDocumentMargin(8)
+        lv.addWidget(self.hist_view)
         v.addWidget(listcard, 1)
         return page
 
@@ -1320,41 +1317,58 @@ class MainWindow(QMainWindow):
             return f"昨天 · {d.month}月{d.day}日 周{wd}"
         return f"{d.month}月{d.day}日 周{wd}"
 
-    def _history_row(self, rec):
-        row = QWidget()
-        row.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        h = QHBoxLayout(row)
-        h.setContentsMargins(0, 7, 0, 7)
-        h.setSpacing(12)
-        ts = datetime.fromtimestamp(rec["ts"])
-        tm = QLabel(ts.strftime("%H:%M:%S"))
-        tm.setFont(font_mono(8))
-        tm.setStyleSheet(f"color: {TEXT_3};")
-        tm.setFixedWidth(56)
-        h.addWidget(tm, 0, Qt.AlignmentFlag.AlignTop)
-        is_voice = rec.get("dir") == "voice"
-        tag = QLabel("中→外" if is_voice else "外→中")
-        tag.setFont(font_ui(8, bold=True))
-        tag.setStyleSheet(f"color: {OK if is_voice else ACCENT};")
-        tag.setFixedWidth(40)
-        h.addWidget(tag, 0, Qt.AlignmentFlag.AlignTop)
-        col = QVBoxLayout()
-        col.setSpacing(2)
-        dst = QLabel(rec.get("dst", ""))
-        dst.setFont(font_ui(10))
-        dst.setStyleSheet(f"color: {TEXT};")
-        dst.setWordWrap(True)
-        dst.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        col.addWidget(dst)
-        src = (rec.get("src") or "").strip()
-        if src:
-            sl = QLabel(src)
-            sl.setFont(font_ui(9))
-            sl.setStyleSheet(f"color: {TEXT_3};")
-            sl.setWordWrap(True)
-            col.addWidget(sl)
-        h.addLayout(col, 1)
-        return row
+    @staticmethod
+    def _hist_text(text):
+        """转义后把换行变 <br>，供 QTextBrowser 的 HTML 使用。"""
+        return html.escape(str(text or "")).replace("\n", "<br>")
+
+    def _history_html(self, recs, direction, today, yesterday):
+        label = self._hist_label(direction)
+        tag = "中→外" if direction == "voice" else "外→中"
+        tag_color = OK if direction == "voice" else ACCENT
+        parts = [
+            '<html><body style="margin:0; font-family:\'Microsoft YaHei UI\'; '
+            f'font-size:14px; color:{TEXT};">'
+        ]
+        last_date = None
+        shown = 0
+        for rec in reversed(recs):
+            if shown >= HISTORY_DISPLAY_LIMIT:
+                break
+            ts = datetime.fromtimestamp(rec["ts"])
+            d = ts.date()
+            if d != last_date:
+                if last_date is not None:
+                    parts.append('<p style="margin:0; height:6px;"></p>')
+                head = self._history_day_label(d, today, yesterday)
+                parts.append(
+                    '<table width="100%%" cellspacing="0" cellpadding="0" style="margin-top:8px;">'
+                    '<tr><td style="color:%s; font-weight:600; font-size:13px; '
+                    'padding-bottom:4px;">%s</td></tr>'
+                    '<tr><td style="border-bottom:1px solid #262b38;"></td></tr></table>'
+                    % (TEXT_2, html.escape(head)))
+                last_date = d
+            dst = self._hist_text(rec.get("dst", ""))
+            src = (rec.get("src") or "").strip()
+            src_html = ('<br><span style="color:%s; font-size:12px;">%s</span>'
+                        % (TEXT_3, self._hist_text(src))) if src else ""
+            parts.append(
+                '<table width="100%%" cellspacing="0" cellpadding="0" style="margin-top:6px; margin-bottom:6px;">'
+                '<tr>'
+                '<td width="58" valign="top" style="color:%s; font-family:Consolas; font-size:12px;">%s</td>'
+                '<td width="44" valign="top" style="color:%s; font-weight:600; font-size:12px;">%s</td>'
+                '<td valign="top" style="color:%s; font-size:14px;">%s%s</td>'
+                '</tr></table>'
+                % (TEXT_3, ts.strftime("%H:%M:%S"), tag_color, tag, TEXT, dst, src_html))
+            shown += 1
+        if len(recs) > shown:
+            total = len(recs)
+            parts.append(
+                '<p style="color:%s; font-size:12px; margin-top:10px;">'
+                '仅显示最近 %d 条（%s共 %d 条）；更早的仍在 history.jsonl 里，可缩短保留天数自动清理。</p>'
+                % (TEXT_3, shown, label, total))
+        parts.append("</body></html>")
+        return "".join(parts)
 
     def _refresh_history_if_visible(self):
         if self.stack.currentIndex() == PAGE_HISTORY and self._history_dirty:
@@ -1362,9 +1376,9 @@ class MainWindow(QMainWindow):
             self._refresh_history_view(keep_scroll=True)
 
     def _refresh_history_view(self, keep_scroll=False):
-        if not hasattr(self, "hist_body_v"):
+        if not hasattr(self, "hist_view"):
             return
-        sb = self.hist_scroll.verticalScrollBar()
+        sb = self.hist_view.verticalScrollBar()
         old_scroll = sb.value()
         self._history_prune(save=True)
         self._history_dirty = False
@@ -1373,50 +1387,16 @@ class MainWindow(QMainWindow):
         recs = [r for r in self._history if self._hist_dir_of(r) == direction]
         total = len(recs)
         self.hist_count.setText(f"{label} · 共 {total} 条 · 保留 {self._history_days()} 天")
-        lay = self.hist_body_v
-        while lay.count():
-            item = lay.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.setParent(None)   # 立即摘掉，避免 findChildren 还能拿到待销毁的旧条目
-                w.deleteLater()
         if not total:
-            empty = QLabel(f"还没有「{label}」记录：点「开始翻译」后，收尾的字幕会自动记到这里。")
-            empty.setFont(font_ui(9))
-            empty.setStyleSheet(f"color: {TEXT_3};")
-            empty.setContentsMargins(0, 18, 0, 8)
-            lay.addWidget(empty)
-            lay.addStretch(1)
+            self.hist_view.setHtml(
+                '<html><body style="margin:0; font-family:\'Microsoft YaHei UI\'; font-size:13px; '
+                f'color:{TEXT_3};"><p style="margin-top:18px;">还没有「{html.escape(label)}」记录：'
+                "点「开始翻译」后，收尾的字幕会自动记到这里。</p></body></html>")
             sb.setValue(0)
             return
         today = datetime.now().date()
         yesterday = today - timedelta(days=1)
-        shown = 0
-        last_date = None
-        for rec in reversed(recs):
-            if shown >= HISTORY_DISPLAY_LIMIT:
-                break
-            d = datetime.fromtimestamp(rec["ts"]).date()
-            if d != last_date:
-                if last_date is not None:
-                    lay.addSpacing(6)
-                head = QLabel(self._history_day_label(d, today, yesterday))
-                head.setFont(font_ui(9, bold=True))
-                head.setStyleSheet(f"color: {TEXT_2};")
-                head.setContentsMargins(0, 10, 0, 4)
-                lay.addWidget(head)
-                lay.addWidget(self._divider())
-                last_date = d
-            lay.addWidget(self._history_row(rec))
-            shown += 1
-        if total > shown:
-            more = QLabel(f"仅显示最近 {shown} 条（{label}共 {total} 条）；更早的仍在 history.jsonl 里，可缩短保留天数自动清理。")
-            more.setFont(font_ui(9))
-            more.setStyleSheet(f"color: {TEXT_3};")
-            more.setWordWrap(True)
-            more.setContentsMargins(0, 12, 0, 4)
-            lay.addWidget(more)
-        lay.addStretch(1)
+        self.hist_view.setHtml(self._history_html(recs, direction, today, yesterday))
         if keep_scroll:
             QTimer.singleShot(0, lambda v=old_scroll: self._restore_hist_scroll(v))
         else:
@@ -1424,7 +1404,7 @@ class MainWindow(QMainWindow):
 
     def _restore_hist_scroll(self, value):
         try:
-            sb = self.hist_scroll.verticalScrollBar()
+            sb = self.hist_view.verticalScrollBar()
             sb.setValue(min(value, sb.maximum()))
         except RuntimeError:
             pass
@@ -2576,6 +2556,15 @@ class MainWindow(QMainWindow):
             if len(self._sub_live_cur) > 1200:
                 self._sub_live_cur = self._sub_live_cur[-800:]
 
+    def _sub_src_tail(self):
+        """底部原文小字：整句层开启时优先用专用转写定稿的原文（会被校正、更完整），
+        还没收到 ASR 定稿的新一句才退回 Live 的实时原文转写。"""
+        if self._sub_entries:
+            src = (self._sub_entries[-1].get("src") or "").strip()
+            if src:
+                return src
+        return self.buf.src_tail()
+
     def _sub_display(self):
         """返回 (已定稿/较早的行列表, 当前临时行)；供 overlay.set_content 使用。"""
         entries = list(self._sub_entries)
@@ -3310,7 +3299,7 @@ class MainWindow(QMainWindow):
             lines, cur = self._sub_display()
             lines = [self._apply_glossary(x, pairs) for x in lines]
             cur = self._apply_glossary(cur, pairs)
-            self.overlay.set_content(lines, cur, self.buf.src_tail())
+            self.overlay.set_content(lines, cur, self._sub_src_tail())
         else:
             lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines]
             dst_cur = self._apply_glossary(self.buf.dst_cur, pairs)
