@@ -26,6 +26,10 @@ WS_URL = ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelangua
 
 # 延迟监测：每隔多少秒发一次 WebSocket ping（频率越高延迟数字刷新越快，1s 即可）
 PING_INTERVAL = 1.0
+# 长时间没有音频上行时（PTT 待机 / 字幕被阈值全部静音），每 10 秒补 100ms 静音，
+# 防止服务端按「client inactivity」在约 2 分钟后踢掉会话（PTT 待机时尤其常见）
+IDLE_SILENCE_INTERVAL = 10.0
+SILENCE_CHUNK = b"\x00" * 3200
 
 
 class GeminiLiveClient(threading.Thread):
@@ -60,31 +64,8 @@ class GeminiLiveClient(threading.Thread):
             except Exception:
                 pass
 
-    def send_audio_end(self):
-        """语音输入：告诉服务器这一段话说完了（松开按键/说完时调用，线程安全）。"""
-        loop = self._loop
-        if loop is None:
-            return
-        try:
-            loop.call_soon_threadsafe(self._schedule_audio_end)
-        except Exception:
-            pass
-
-    def _schedule_audio_end(self):
-        try:
-            asyncio.ensure_future(self._send_audio_end())
-        except Exception:
-            pass
-
-    async def _send_audio_end(self):
-        ws = self._ws
-        if ws is None:
-            return
-        try:
-            await ws.send(json.dumps({"realtime_input": {"audio_stream_end": True}}))
-            log.info("audio_stream_end sent")
-        except Exception as e:  # noqa: BLE001
-            log.info("audio_stream_end failed: %s", type(e).__name__)
+    # 注意：不要发送 realtimeInput.audioStreamEnd。实测它会立刻把译文截断（例如
+    # 「市場はどう？いける？」只剩「市場はどう？」），PTT 松开后改为继续送 ~0.35s 尾音/静音。
 
     def _abort(self):
         # 直接取消收发任务，让 _main 立刻退出，不依赖 ws.close() 的握手
@@ -185,7 +166,9 @@ class GeminiLiveClient(threading.Thread):
                         err = ack.get("error", ack)
                         raise RuntimeError("握手失败：" + json.dumps(err, ensure_ascii=False)[:200])
                     attempt = 0
-                    self._drain_queue()
+                    # 字幕方向重连后丢掉积压旧音频；语音输入方向保留（重连期间按住说的话不丢）
+                    if not self.voice_mode:
+                        self._drain_queue()
                     self._emit_status("ready")
                     sender = asyncio.create_task(self._sender(ws))
                     receiver = asyncio.create_task(self._receiver(ws))
@@ -233,12 +216,18 @@ class GeminiLiveClient(threading.Thread):
             pass
 
     async def _sender(self, ws):
+        last_sent = time.monotonic()
         while not self._stop_evt.is_set():
             try:
                 chunk = self.q.get_nowait()
+                last_sent = time.monotonic()
             except queue.Empty:
-                await asyncio.sleep(0.02)
-                continue
+                now = time.monotonic()
+                if now - last_sent < IDLE_SILENCE_INTERVAL:
+                    await asyncio.sleep(0.02)
+                    continue
+                chunk = SILENCE_CHUNK      # 待机静音心跳，保活会话
+                last_sent = now
             payload = {
                 "realtime_input": {
                     "audio": {

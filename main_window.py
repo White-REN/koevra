@@ -127,6 +127,7 @@ class MainWindow(QMainWindow):
         # 中文→外语 按住说话（PTT）：连接/麦克风常驻，按住触发键才发送音频，松开复制外语到剪贴板
         self._ptt_down = False
         self._ptt_sending = False
+        self._ptt_tail_until = 0.0   # 松开后继续采集/发送尾音的截止时间，避免吞掉最后一个音节
         self._ptt_was_down = False
         self._ptt_pending = False
         self._ptt_got_output = False
@@ -2469,7 +2470,8 @@ class MainWindow(QMainWindow):
             log.info("team monitor stop")
 
     def _make_voice_capture(self, bridge):
-        gate = (lambda: bool(self._ptt_sending)) if self._voice_input_mode() == "ptt" else None
+        # 按住期间 + 松开后的短暂尾音窗口内都继续送音频（保留句尾，并给模型一点静音收尾）
+        gate = (lambda: bool(self._ptt_sending or time.time() < self._ptt_tail_until)) if self._voice_input_mode() == "ptt" else None
         return AudioCapture(
             self.cfg.get("voice_mic_key", ""), self.voice_q,
             on_level=lambda v, s=bridge: s.level.emit(v),
@@ -3380,6 +3382,7 @@ class MainWindow(QMainWindow):
     def _ptt_reset_state(self):
         self._ptt_down = False
         self._ptt_sending = False
+        self._ptt_tail_until = 0.0
         self._ptt_was_down = False
         self._ptt_pending = False
         self._ptt_got_output = False
@@ -3394,6 +3397,7 @@ class MainWindow(QMainWindow):
     def _ptt_abort_pending(self):
         self._ptt_down = False
         self._ptt_sending = False
+        self._ptt_tail_until = 0.0
         self._ptt_was_down = False
         self._ptt_pending = False
         self._ptt_got_output = False
@@ -3413,6 +3417,11 @@ class MainWindow(QMainWindow):
             self._ptt_last_target_at = now
 
     def _poll_ptt_key(self):
+        now = time.time()
+        # 松开后的尾音窗口结束：停止送麦克风音频（不发 audio_stream_end，否则模型会截断后半句译文）
+        if self._ptt_sending and not self._ptt_down and self._ptt_tail_until and now >= self._ptt_tail_until:
+            self._ptt_sending = False
+            self._ptt_tail_until = 0.0
         if not self.voice_running or self._voice_input_mode() != "ptt" or self._capturing_ptt:
             self._ptt_was_down = False
             return
@@ -3434,6 +3443,7 @@ class MainWindow(QMainWindow):
         self._refresh_overlay()
         self._ptt_down = True
         self._ptt_sending = True
+        self._ptt_tail_until = 0.0
         self._ptt_pending = False
         self._ptt_got_output = False
         self._ptt_got_target = False
@@ -3449,17 +3459,13 @@ class MainWindow(QMainWindow):
         if not self._ptt_down:
             return
         self._ptt_down = False
-        self._ptt_sending = False
         now = time.time()
+        # 不立刻关麦克风：再送 ~0.35s（收进句尾被切掉的半个 100ms 块 + 尾部静音让模型收句）
+        self._ptt_tail_until = now + 0.35
         self._ptt_pending = True
         self._ptt_release_at = now
         self._ptt_last_output_at = now
         self._ptt_finish_timer.start()
-        try:
-            if self._voice_client is not None:
-                self._voice_client.send_audio_end()
-        except Exception:
-            pass
         if self._voice_state[0] == "ready":
             self._set_voice_status("ready", "翻译中…")
         self.overlay_v.set_placeholder("翻译中…")
@@ -3471,13 +3477,14 @@ class MainWindow(QMainWindow):
             return
         now = time.time()
         since = now - self._ptt_release_at
+        # 注意：模型可能分几段吐译文，段间隔实测可达 ~1.5s；过于着急会只复制前半句
         if self._ptt_got_target:
-            done = since >= 0.35 and (now - self._ptt_last_target_at) >= 0.65
+            done = since >= 1.8 and (now - self._ptt_last_target_at) >= 1.6
         elif self._ptt_got_output:
-            done = since >= 1.5 and (now - self._ptt_last_output_at) >= 0.65
+            done = since >= 2.2 and (now - self._ptt_last_output_at) >= 1.6
         else:
-            done = since >= 3.0
-        if since >= 6.0:
+            done = since >= 5.5
+        if since >= 8.0:
             done = True
         if done:
             self._finish_ptt_copy()
@@ -3487,6 +3494,7 @@ class MainWindow(QMainWindow):
             return
         self._ptt_pending = False
         self._ptt_sending = False
+        self._ptt_tail_until = 0.0
         self._ptt_finish_timer.stop()
         self.voice_buf.finalize()
         text = "\n".join(t for t in self.voice_buf.dst_lines if t).strip()
