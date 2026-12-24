@@ -1689,14 +1689,15 @@ class MainWindow(QMainWindow):
         # 避免启动时在隐藏页上渲染几百个条目拖慢启动
 
     def _on_nav(self, index):
-        self.stack.slide_to(index)   # 新页从下方 88px 上滑归位（300ms）
-        for i, item in enumerate(self.nav_items):
-            item.set_active(i == index)
         if index == PAGE_HISTORY:
             # 离开再回来时，未点「确定」的下拉选择作废，显示回已生效的天数
             self._sync_hist_days_combo()
             if self._history_dirty:
                 self._refresh_history_view()
+        # 先刷新目标页再切：截图滑动动画抓到的就是最新内容
+        self.stack.slide_to(index)   # 新页从下方 88px 上滑归位（300ms）
+        for i, item in enumerate(self.nav_items):
+            item.set_active(i == index)
 
     # ---------- API Key 列表 ----------
     @staticmethod
@@ -3140,17 +3141,26 @@ class MainWindow(QMainWindow):
             return "等待声音", TEXT_3
         return ("收音中", TEXT_2) if v > 6 else ("等待声音", TEXT_3)
 
+    @staticmethod
+    def _set_text_if_changed(label, text):
+        if label.text() != text:
+            label.setText(text)
+
     def _on_level(self, v):
         if not self._is_current():
             return
         self._last_level = time.time()
         text, color = self._level_caption(v, self._sub_threshold())
+        pct_txt = f"{int(v)}%"
         for bar, pct, cap in ((self.level_bar, self.level_pct, self.level_caption),
                               (self.sub_level_bar, self.sub_level_pct, self.sub_level_caption)):
             bar.set(v)
-            pct.setText(f"{int(v)}%")
-            cap.setText(text)
-            cap.setStyleSheet(f"color: {color};")
+            # 文案和颜色不变时跳过 setText / setStyleSheet（10Hz 回调下减少无谓样式重算）
+            self._set_text_if_changed(pct, pct_txt)
+            self._set_text_if_changed(cap, text)
+            if getattr(cap, "_cap_color", None) != color:
+                cap._cap_color = color
+                cap.setStyleSheet(f"color: {color};")
 
     def _on_latency(self, ms):
         if not self._is_current():
@@ -3162,8 +3172,11 @@ class MainWindow(QMainWindow):
             color = WARN
         else:
             color = TEXT_2
+        txt = f"{ms}ms"
         for lab in (self.latency_label, self.sub_latency):
-            lab.setText(f"{ms}ms")
+            if lab.text() == txt:
+                continue
+            lab.setText(txt)
             lab.setStyleSheet(f"color: {color};")
             lab.setToolTip(f"到 Gemini 服务器的网络往返延迟：{ms} ms（WebSocket ping）")
 
@@ -3204,13 +3217,15 @@ class MainWindow(QMainWindow):
                                   (self.sub_level_bar, self.sub_level_pct, self.sub_level_caption)):
                 if bar._progress > 0:
                     bar.set(0)
-                    pct.setText("0%")
-                    cap.setText("等待声音")
-                    cap.setStyleSheet(f"color: {TEXT_3};")
+                    self._set_text_if_changed(pct, "0%")
+                    self._set_text_if_changed(cap, "等待声音")
+                    if getattr(cap, "_cap_color", None) != TEXT_3:
+                        cap._cap_color = TEXT_3
+                        cap.setStyleSheet(f"color: {TEXT_3};")
         if time.time() - self._last_voice_level > 0.35 and self.v_level_bar._progress > 0:
             self.v_level_bar.set(0)
-            self.v_level_pct.setText("0%")
-            self.v_level_caption.setText("等待声音")
+            self._set_text_if_changed(self.v_level_pct, "0%")
+            self._set_text_if_changed(self.v_level_caption, "等待声音")
             self.v_level_caption.setStyleSheet(f"color: {TEXT_3};")
         # 字幕采集心跳：线程挂掉或超过 4 秒没有数据 → 自动重启
         if self.running and self.capture is not None:
@@ -3231,16 +3246,18 @@ class MainWindow(QMainWindow):
             n = int(self._sub_done_count if self._finalizer_active else self.buf.total_dst)
             elapsed = int(time.time() - self._session_t0)
             txt = f"已翻译 {n} 句 · {elapsed // 60:02d}:{elapsed % 60:02d}"
-            self.session_label.setText(txt)
-            self.session_num.setText(f"{n:02d}")
-            self.sub_session_label.setText(txt)
-            self.sub_session_num.setText(f"{n:02d}")
+            num = f"{n:02d}"
+            for lab in (self.session_label, self.sub_session_label):
+                self._set_text_if_changed(lab, txt)
+            for lab in (self.session_num, self.sub_session_num):
+                self._set_text_if_changed(lab, num)
         # 语音输入方向会话统计
         if self.voice_running and self._voice_t0:
             n = int(self.voice_buf.total_dst)
             elapsed = int(time.time() - self._voice_t0)
-            self.v_session_label.setText(f"已翻译 {n} 句 · {elapsed // 60:02d}:{elapsed % 60:02d}")
-            self.v_session_num.setText(f"{n:02d}")
+            self._set_text_if_changed(
+                self.v_session_label, f"已翻译 {n} 句 · {elapsed // 60:02d}:{elapsed % 60:02d}")
+            self._set_text_if_changed(self.v_session_num, f"{n:02d}")
 
     def _restart_capture(self):
         now = time.time()

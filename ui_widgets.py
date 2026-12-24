@@ -12,7 +12,7 @@ from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QPushButton, QScrollArea, QStackedWidget, QWidget
 
 from theme import (
-    ACCENT, ACCENT_DISABLED, ACCENT_HOVER, ACCENT_PRESSED, LAYER, LAYER_ALT,
+    ACCENT, ACCENT_DISABLED, ACCENT_HOVER, ACCENT_PRESSED, BG, LAYER, LAYER_ALT,
     RADIUS, RADIUS_CTRL, STROKE, TEXT, TEXT_2, TEXT_3, TRACK, WARN, font_mono, font_ui,
 )
 
@@ -409,6 +409,7 @@ class Bar(QWidget):
         self.setFixedHeight(height)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._progress = 0.0
+        self._target = 0.0      # 上一次动画目标值（相同/接近时不重复启动动画）
         self._threshold = 0.0   # 阈值刻度（0~100，0=不显示）
         self._anim = QPropertyAnimation(self, b"progress", self)
         self._anim.setDuration(160)
@@ -425,6 +426,10 @@ class Bar(QWidget):
 
     def set(self, value: float) -> None:  # noqa: A003
         target = max(0.0, min(100.0, float(value)))
+        # 电平以 10Hz 回调，稳定时目标几乎不变；避免每次都重启 160ms 动画
+        if abs(target - self._target) < 0.5:
+            return
+        self._target = target
         self._anim.stop()
         self._anim.setStartValue(self._progress)
         self._anim.setEndValue(target)
@@ -498,11 +503,22 @@ class Dot(QWidget):
             return
         self._pulsing = on
         if on:
-            self._pulse_anim.start()
+            if self.isVisible():
+                self._pulse_anim.start()
         else:
             self._pulse_anim.stop()
             self._pulse = 0.0
             self.update()
+
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        if self._pulsing and self._pulse_anim.state() != QAbstractAnimation.State.Running:
+            self._pulse_anim.start()
+
+    def hideEvent(self, e):  # noqa: N802
+        super().hideEvent(e)
+        if self._pulse_anim.state() == QAbstractAnimation.State.Running:
+            self._pulse_anim.stop()
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -800,9 +816,46 @@ class Segmented(QWidget):
             p.drawText(QRectF(x, 0.0, w, self.height()), Qt.AlignmentFlag.AlignCenter, t)
 
 
+class _SlideVeil(QWidget):
+    """切页动画的轻量图层：只贴旧页/新页各一张截图，每帧只做位图拷贝，
+    不再移动真实页面触发整页重绘（翻译中主窗口持续刷新时也不会掉帧）。"""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self._old = None
+        self._new = None
+        self._offset = 0.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+
+    def set_frames(self, old_pix, new_pix) -> None:
+        self._old = old_pix
+        self._new = new_pix
+
+    def _get_offset(self) -> float:
+        return self._offset
+
+    def _set_offset(self, v) -> None:
+        self._offset = float(v)
+        self.update()
+
+    offset = Property(float, _get_offset, _set_offset)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(BG))
+        if self._old is not None and not self._old.isNull():
+            p.drawPixmap(0, 0, self._old)
+        if self._new is not None and not self._new.isNull():
+            p.drawPixmap(0, int(round(self._offset)), self._new)
+
+
 class AnimatedStack(QStackedWidget):
     """带进场动画的页面栈（照 Onkoku anim.py）：新页从下方 88px 上滑归位，
-    300ms OutCubic；不加淡入（自绘控件套透明度会发虚）。接口与 QStackedWidget 一致。"""
+    300ms OutCubic；不加淡入（自绘控件套透明度会发虚）。接口与 QStackedWidget 一致。
+
+    动画期间用 `_SlideVeil` 贴两张截图滑动、并暂停真实新页的更新，
+    所以页面再复杂、后台刷新再频繁，切页也只是位图合成。"""
 
     SLIDE_OFFSET = 88
     SLIDE_DURATION = 300
@@ -810,6 +863,17 @@ class AnimatedStack(QStackedWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._animation: QPropertyAnimation | None = None
+        self._anim_target: QWidget | None = None
+        self._veil: _SlideVeil | None = None
+
+    def _grab(self, widget):
+        if widget is None:
+            return None
+        try:
+            pm = widget.grab()
+            return None if pm.isNull() else pm
+        except Exception:  # noqa: BLE001
+            return None
 
     def slide_to(self, index: int, animate: bool = True) -> None:
         if index < 0 or index >= self.count():
@@ -817,22 +881,50 @@ class AnimatedStack(QStackedWidget):
         if index == self.currentIndex() and self._animation is None:
             return
         self._stop_animation()
+        w, h = self.width(), self.height()
+        old = self.currentWidget()
+        if not animate or w < 4 or h < 4:
+            super().setCurrentIndex(index)
+            widget = self.currentWidget()
+            if widget is not None:
+                widget.move(0, 0)
+            return
+        # 切页前抓旧页（切走后旧页会被隐藏）
+        old_pix = self._grab(old)
         super().setCurrentIndex(index)
         target = self.currentWidget()
         if target is None:
             return
-        if not animate:
+        target.setGeometry(0, 0, w, h)
+        try:
+            target.ensurePolished()
+            lay = target.layout()
+            if lay is not None:
+                lay.activate()
+        except Exception:  # noqa: BLE001
+            pass
+        new_pix = self._grab(target)
+        if old_pix is None and new_pix is None:
             target.move(0, 0)
             return
-        # 首次切到还没显示过的页面时，宽高可能仍是默认值，先同步一次
-        target.setGeometry(0, 0, self.width(), self.height())
-        target.move(0, self.SLIDE_OFFSET)
-        anim = QPropertyAnimation(target, b"pos", self)
+        veil = self._veil
+        if veil is None:
+            veil = _SlideVeil(self)
+            self._veil = veil
+        veil.setGeometry(0, 0, w, h)
+        veil.set_frames(old_pix, new_pix)
+        veil.offset = float(self.SLIDE_OFFSET)
+        veil.show()
+        veil.raise_()
+        # 动画期间真实新页被不透明截图盖住，暂停它的重绘（内容有变化会在结束后补画）
+        target.setUpdatesEnabled(False)
+        self._anim_target = target
+        anim = QPropertyAnimation(veil, b"offset", self)
         anim.setDuration(self.SLIDE_DURATION)
-        anim.setStartValue(QPoint(0, self.SLIDE_OFFSET))
-        anim.setEndValue(QPoint(0, 0))
+        anim.setStartValue(float(self.SLIDE_OFFSET))
+        anim.setEndValue(0.0)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        anim.finished.connect(lambda: target.move(0, 0))
+        anim.finished.connect(self._finish_animation)
         self._animation = anim
         anim.start()
 
@@ -843,21 +935,39 @@ class AnimatedStack(QStackedWidget):
         widget = self.currentWidget()
         if widget is not None:
             widget.move(0, 0)
+            if not widget.updatesEnabled():
+                widget.setUpdatesEnabled(True)
+            widget.update()
+
+    def _finish_animation(self) -> None:
+        self._animation = None
+        veil = self._veil
+        if veil is not None:
+            veil.hide()
+        target = self._anim_target
+        self._anim_target = None
+        if target is not None:
+            try:
+                target.move(0, 0)
+                target.setUpdatesEnabled(True)
+                target.update()
+            except RuntimeError:
+                pass
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        if self._animation is None:
-            return
-        self._stop_animation()
+        if self._animation is not None:
+            self._stop_animation()
 
     def _stop_animation(self) -> None:
-        if self._animation is None:
+        anim = self._animation
+        if anim is None:
             return
-        self._animation.stop()
-        self._animation = None
-        widget = self.currentWidget()
-        if widget is not None:
-            widget.move(0, 0)
+        try:
+            anim.stop()
+        except RuntimeError:
+            pass
+        self._finish_animation()
 
 
 class SmoothScrollArea(QScrollArea):

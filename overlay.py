@@ -12,7 +12,9 @@
 同一行内不另计），超出时从最旧的行开始丢，始终保留最新内容。原文小字由独立的
 「显示原文」开关控制，最多占 1 行、不计入 `max_lines`。
 """
-from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, QRectF, Signal
+from PySide6.QtCore import (
+    Property, QAbstractAnimation, QEasingCurve, QPropertyAnimation, Qt, QRectF, Signal,
+)
 from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen, QTextLayout, QTextOption,
 )
@@ -114,7 +116,32 @@ class SubtitleOverlay(QWidget):
 
     def _set_ph_t(self, v: float) -> None:
         self._placeholder_t = float(v)
-        self.update()
+        # 只有待命提示真正显示时（无内容、无预览、可见）才需要重绘
+        if self._ph_should_run() and self.isVisible():
+            self.update()
+
+    def _ph_should_run(self):
+        return bool(self._placeholder) and not self._items and not self._preview
+
+    def _sync_ph_anim(self):
+        """待命呼吸只在空字幕、显示占位提示时运行；出字后立刻停掉，避免透明窗口每帧重绘。"""
+        want = self._ph_should_run() and self.isVisible()
+        running = self._ph_anim.state() == QAbstractAnimation.State.Running
+        if want and not running:
+            self._ph_anim.start()
+        elif not want and running:
+            self._ph_anim.stop()
+            self._placeholder_t = 0.0
+
+    def showEvent(self, e):  # noqa: N802
+        super().showEvent(e)
+        self._sync_ph_anim()
+
+    def hideEvent(self, e):  # noqa: N802
+        super().hideEvent(e)
+        if self._ph_anim.state() == QAbstractAnimation.State.Running:
+            self._ph_anim.stop()
+            self._placeholder_t = 0.0
 
     placeholder_t = Property(float, _get_ph_t, _set_ph_t)
 
@@ -124,12 +151,11 @@ class SubtitleOverlay(QWidget):
         if text == self._placeholder:
             return
         self._placeholder = text
-        if text:
-            self._ph_anim.start()
-        else:
+        if not text:
             self._ph_anim.stop()
             self._placeholder_t = 0.0
         self._sync_visibility()
+        self._sync_ph_anim()
         self.update()
 
     def _sync_visibility(self):
@@ -178,6 +204,7 @@ class SubtitleOverlay(QWidget):
         self._src_tail = src_tail
         self._recalc(keep_bottom=True)
         self._sync_visibility()
+        self._sync_ph_anim()
         self.update()
 
     def set_voice_content(self, v_lines, v_cur, v_src):
@@ -191,6 +218,7 @@ class SubtitleOverlay(QWidget):
         self._preview = preview
         self._recalc(keep_bottom=True)
         self._sync_visibility()
+        self._sync_ph_anim()
         self.update()
 
     def apply_style(self):
@@ -386,11 +414,13 @@ class SubtitleOverlay(QWidget):
         items, h = self._layout(width)
         self._items = items
         self._height = h
-        self.setFixedSize(width, h)
-        if keep_bottom:
-            self.move(geo.x(), bottom - h)
-        else:
-            self.move(geo.x(), geo.y())
+        # 宽高没变就不要重设固定尺寸/移动窗口：透明置顶窗口每次几何变更都会让 DWM 重新合成
+        if geo.width() != width or geo.height() != h:
+            self.setFixedSize(width, h)
+            if keep_bottom:
+                self.move(geo.x(), bottom - h)
+            else:
+                self.move(geo.x(), geo.y())
 
     # ---------- 绘制 ----------
     def paintEvent(self, event):  # noqa: N802
