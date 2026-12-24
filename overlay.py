@@ -8,9 +8,9 @@
 字号、原文/假名开关都取自各自的样式（cfg["styles"][kind]），互不挤压；
 锁定状态鼠标穿透，解除锁定后可用鼠标拖动，松开时把新位置写回配置。
 
-行数是硬约束：`max_lines` = 悬浮窗最多显示的视觉行数（译文自动换行 + 原文小字合计，
-假名附在同一行内不另计）；超出时从最旧的行开始丢，始终保留最新内容。原文小字最多 1 行，
-行数上限为 1 时只显示译文。
+行数约束只作用于译文：`max_lines` = 译文最多显示的视觉行数（自动换行也计入，假名附在
+同一行内不另计），超出时从最旧的行开始丢，始终保留最新内容。原文小字由独立的
+「显示原文」开关控制，最多占 1 行、不计入 `max_lines`。
 """
 from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, QRectF, Signal
 from PySide6.QtGui import (
@@ -315,10 +315,10 @@ class SubtitleOverlay(QWidget):
                         if ln:
                             dst_rows.append({"kind": k, "text": ln, "live": live})
 
-        # 2) 原文小字最多占 1 行（行数上限 >= 2 时给它留 1 行；=1 时只显示译文）
+        # 2) 原文小字由「显示原文」开关单独控制，最多 1 行，不占译文行数额度
         src_kind, src_text, src_live = (src_blocks[-1] if src_blocks else (None, "", False))
-        show_src = bool(src_text) and bool(style.get("show_source", True)) and max_lines >= 2
-        dst_budget = max(1, max_lines - (1 if show_src else 0))
+        show_src = bool(src_text) and bool(style.get("show_source", True))
+        dst_budget = max_lines
         if len(dst_rows) > dst_budget:
             dst_rows = dst_rows[-dst_budget:]
 

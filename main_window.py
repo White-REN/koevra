@@ -1458,7 +1458,7 @@ class MainWindow(QMainWindow):
                                                             st["font_size"], lambda x: f"{x}px", self._on_font)
         cv.addWidget(row)
         cv.addWidget(self._divider())
-        self.sl_lines, row, self.lab_lines = self._slider_row("显示行数", "悬浮窗最多显示几行文字（译文 + 原文合计，自动换行也计入）；设为 1 只显示译文", 1, 5,
+        self.sl_lines, row, self.lab_lines = self._slider_row("显示行数", "译文最多显示几行（自动换行也计入，超出从最旧的行丢弃）；原文小字另算，最多 1 行，由「显示原文」开关单独控制", 1, 5,
                                                               st["max_lines"], lambda x: f"{x} 行", self._on_lines)
         cv.addWidget(row)
         cv.addWidget(self._divider())
