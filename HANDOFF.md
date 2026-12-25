@@ -40,7 +40,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 
 **打包踩过的坑（务必注意）**：
 
-1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.2.0 = 97,806,684 字节（2026-12-24 19:05 重打，含 Raw Input 触发键 + 字幕行数只限译文/原文独立开关 + 外翻中整句重译层 + Gemini 连接显式代理 + 中翻外术语特化（外翻中干净输入）+ 字幕记录渲染优化/原文定稿校正 + 按住说话整段转写翻译（keep-alive 连接池 + 对冲翻译 + 扩展识别词表）+ 切页截图动画；SHA-256 `feb21e64…134a0b3`）+ 字幕记录渲染优化/原文定稿校正 + 按住说话改为整段离线转写+整句翻译 + 切页截图动画/翻译期间减少常驻重绘；SHA-256 `b0e5ea41…d910d07`））和日志里的 `Successful compile`。
+1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.2.0 = 97,817,713 字节，2026-12-25 15:30 重打，含 Raw Input 触发键 + 字幕行数只限译文/原文独立开关 + 外翻中整句重译层 + Gemini 连接显式代理 + 中翻外术语特化（外翻中干净输入）+ 字幕记录渲染优化/原文定稿校正 + 按住说话流式转写（gemini-transcribe-live-1 常驻）+ 离线兜底 + keep-alive 连接池 + 对冲翻译 + 扩展识别词表 + 切页截图动画；SHA-256 `6f856d34…9c5174ad`）和日志里的 `Successful compile`。
 2. 校验安装包完整性：文件末尾附近应能找到 `Inno Setup Setup Data` 标识（`data.rfind(...)` 在 size-1.5MB 左右，> 0 即完整）。
 3. 沙箱**禁止**运行安装包做静默安装测试（`/VERYSILENT` 会被安全策略拦截），只能靠 ISCC 成功 + 结构检查 + 打包版 `--selftest`；最终“双击下一步装完启动”需要用户确认。
 4. `build.py` 清理 `build/` 和 `dist/KOEVRA`，不会自动删旧安装包——打完手动删上一版 `installer/output/KOEVRA-*.exe`。
