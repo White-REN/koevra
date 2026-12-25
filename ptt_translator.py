@@ -12,6 +12,7 @@
   3.5-flash-lite，谁先返回有效的整句译文就用谁，把网络抖动造成的 4~9 秒长尾压到 2~3 秒。
 - 单次请求超时收紧到 2.8s，整句翻译总等待上限 4.2s；失败/取消不影响旧逻辑。
 """
+import asyncio
 import base64
 import http.client
 import io
@@ -22,6 +23,8 @@ import threading
 import time
 import wave
 
+import websockets
+
 import netproxy
 import valorant_terms
 
@@ -29,6 +32,9 @@ log = logging.getLogger("valo")
 
 API_HOST = "generativelanguage.googleapis.com"
 API_PATH = "/v1beta/models/{model}:generateContent?key={key}"
+WS_URL = ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta."
+          "GenerativeService.BidiGenerateContent?key={key}")
+STREAM_MODEL = "gemini-transcribe-live-1"
 TRANSCRIBE_MODELS = ["gemini-transcribe-1", "gemini-3.5-transcribe"]
 TEXT_MODELS = [
     {"name": "gemini-3.1-flash-lite", "think": {"thinkingBudget": 0}},
@@ -188,20 +194,295 @@ def warmup_connection(proxy_cfg="", timeout=4.0):
     return HTTP_POOL.warm(proxy_cfg, timeout=timeout)
 
 
+class AudioTee:
+    """语音采集的出口：音频块同时写入本地录音队列和流式转写队列。
+
+    `get_nowait()` 只读本地录音队列（流式转写失败时回退离线管线要用整段录音）。
+    `AudioCapture` 只调用 `put_nowait`，队列满时各自丢最旧块，不阻塞采集线程。
+    """
+
+    def __init__(self, rec_q, stream_q):
+        self.rec_q = rec_q
+        self.stream_q = stream_q
+
+    @staticmethod
+    def _offer(q, chunk):
+        try:
+            q.put_nowait(chunk)
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(chunk)
+            except queue.Full:
+                pass
+
+    def put_nowait(self, chunk):
+        self._offer(self.rec_q, chunk)
+        self._offer(self.stream_q, chunk)
+
+    def get_nowait(self):
+        return self.rec_q.get_nowait()
+
+    def empty(self):
+        return self.rec_q.empty()
+
+    def drain(self):
+        for q in (self.rec_q, self.stream_q):
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+
+
+class PttStreamTranscriber(threading.Thread):
+    """按住说话用的常驻流式转写（gemini-transcribe-live-1）。
+
+    按住期间音频块边采边推（经 `audio_queue`），松开后由主窗口补 100ms 静音块
+    让 VAD 收句，FINAL 通常在松开后 0.1–0.6 秒到达。
+    空转时每 10 秒发 100ms 静音保活；断线自动重连，重连期间队列里的音频不丢。
+    """
+
+    HEARTBEAT_INTERVAL = 10.0
+    SILENCE_CHUNK = b"\x00" * 3200   # 100ms 16k s16le 静音
+
+    def __init__(self, api_key, audio_queue, vocab=None, on_final=None, on_interim=None,
+                 on_status=None, proxy="", model=STREAM_MODEL):
+        super().__init__(daemon=True, name="koevra-ptt-stream")
+        self.api_key = (api_key or "").strip()
+        self.q = audio_queue
+        self.vocab = list(vocab or [])
+        self.on_final = on_final        # on_final(text)
+        self.on_interim = on_interim    # on_interim(text)
+        self.on_status = on_status      # on_status("connecting"|"ready"|"reconnecting"|"stopped")
+        self.proxy_cfg = proxy or ""
+        self.model = model or STREAM_MODEL
+        self._stop_evt = threading.Event()
+        self._loop = None
+        self._ws = None
+        self._sender_task = None
+        self._receiver_task = None
+        self._last_send_at = 0.0
+
+    # ---------- 外部接口 ----------
+    def clear_audio(self):
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                break
+
+    def push_silence(self):
+        try:
+            self.q.put_nowait(self.SILENCE_CHUNK)
+        except queue.Full:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.q.put_nowait(self.SILENCE_CHUNK)
+            except queue.Full:
+                pass
+
+    def stop(self):
+        self._stop_evt.set()
+        loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._abort)
+            except Exception:
+                pass
+
+    def _abort(self):
+        for t in (self._sender_task, self._receiver_task):
+            if t is not None:
+                try:
+                    t.cancel()
+                except Exception:
+                    pass
+        ws = self._ws
+        if ws is not None:
+            asyncio.ensure_future(self._close_ws(ws))
+
+    @staticmethod
+    async def _close_ws(ws):
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+    # ---------- 事件 ----------
+    def _emit_status(self, s):
+        log.info("ptt stream status=%s", s)
+        if self.on_status is not None:
+            try:
+                self.on_status(s)
+            except Exception:
+                pass
+
+    def _emit_final(self, text):
+        log.info("ptt stream final: %s", (text or "")[:80])
+        if self.on_final is not None:
+            try:
+                self.on_final(text)
+            except Exception:
+                pass
+
+    def _emit_interim(self, text):
+        if self.on_interim is not None:
+            try:
+                self.on_interim(text)
+            except Exception:
+                pass
+
+    # ---------- 连接 ----------
+    def _build_setup(self):
+        asr_cfg = {"languageCodes": ["zh-CN"]}
+        if self.vocab:
+            asr_cfg["customVocabulary"] = list(self.vocab)
+        return {"setup": {
+            "model": "models/" + self.model,
+            "generationConfig": {"responseModalities": ["TEXT"]},
+            "inputAudioTranscription": asr_cfg,
+            "realtimeInputConfig": {"automaticActivityDetection": {
+                "silenceDurationMs": 300,
+                "prefixPaddingMs": 100,
+                "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
+                "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
+            }},
+        }}
+
+    def run(self):
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        try:
+            self._loop.run_until_complete(self._main())
+        except Exception as e:  # noqa: BLE001
+            log.warning("ptt stream thread error: %s", e)
+        finally:
+            try:
+                self._loop.close()
+            except Exception:
+                pass
+            self._loop = None
+
+    async def _main(self):
+        attempt = 0
+        while not self._stop_evt.is_set():
+            try:
+                self._emit_status("connecting")
+                proxy = await asyncio.to_thread(netproxy.resolve_proxy, self.proxy_cfg)
+                async with websockets.connect(
+                    WS_URL.format(key=self.api_key), max_size=None,
+                    open_timeout=12, ping_interval=20, ping_timeout=20, proxy=proxy,
+                ) as ws:
+                    self._ws = ws
+                    await ws.send(json.dumps(self._build_setup(), ensure_ascii=False))
+                    ack = json.loads(await asyncio.wait_for(ws.recv(), 12))
+                    if "setupComplete" not in ack:
+                        err = ack.get("error", ack)
+                        raise RuntimeError("ptt stream setup failed: "
+                                           + json.dumps(err, ensure_ascii=False)[:200])
+                    attempt = 0
+                    self._last_send_at = time.monotonic()
+                    self._emit_status("ready")
+                    sender = asyncio.create_task(self._sender(ws))
+                    receiver = asyncio.create_task(self._receiver(ws))
+                    self._sender_task, self._receiver_task = sender, receiver
+                    done, pending = await asyncio.wait({sender, receiver},
+                                                       return_when=asyncio.FIRST_COMPLETED)
+                    self._sender_task = self._receiver_task = None
+                    for t in pending:
+                        t.cancel()
+                    for t in done:
+                        exc = t.exception()
+                        if exc is not None:
+                            raise exc
+            except asyncio.CancelledError:
+                break
+            except Exception as e:  # noqa: BLE001
+                netproxy.invalidate(self.proxy_cfg)
+                msg = str(e)
+                low = msg.lower()
+                if "401" in msg or "403" in msg or "api key" in low or "unauthenticated" in low:
+                    log.warning("ptt stream auth error: %s", msg[:160])
+                    self._emit_status("error")
+                    break
+                log.warning("ptt stream error: %s | %s", type(e).__name__, msg[:160])
+                if not self._stop_evt.is_set():
+                    self._emit_status("reconnecting")
+            finally:
+                self._ws = None
+                self._sender_task = self._receiver_task = None
+            if self._stop_evt.is_set():
+                break
+            await asyncio.sleep(min(1.0 * (attempt + 1), 4.0))
+            attempt += 1
+        self._emit_status("stopped")
+
+    async def _sender(self, ws):
+        while not self._stop_evt.is_set():
+            try:
+                chunk = self.q.get_nowait()
+            except queue.Empty:
+                now = time.monotonic()
+                if now - self._last_send_at >= self.HEARTBEAT_INTERVAL:
+                    # 空闲 10 秒补 100ms 静音保活（否则服务端约 1 分钟无音频会 1008 断开）
+                    await ws.send(json.dumps({"realtimeInput": {"audio": {
+                        "data": base64.b64encode(self.SILENCE_CHUNK).decode("ascii"),
+                        "mime_type": "audio/pcm;rate=16000",
+                    }}}))
+                    self._last_send_at = time.monotonic()
+                await asyncio.sleep(0.01)
+                continue
+            self._last_send_at = time.monotonic()
+            payload = {"realtimeInput": {"audio": {
+                "data": base64.b64encode(chunk).decode("ascii"),
+                "mime_type": "audio/pcm;rate=16000",
+            }}}
+            await ws.send(json.dumps(payload))
+
+    async def _receiver(self, ws):
+        async for raw in ws:
+            if self._stop_evt.is_set():
+                break
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if "goAway" in msg:
+                log.info("ptt stream goAway")
+                return
+            sc = msg.get("serverContent")
+            if not isinstance(sc, dict):
+                continue
+            ii = sc.get("interimInputTranscription") or sc.get("interim_input_transcription")
+            if isinstance(ii, dict) and ii.get("text"):
+                self._emit_interim(ii["text"])
+            fi = sc.get("inputTranscription")
+            if isinstance(fi, dict) and fi.get("text"):
+                self._emit_final(fi["text"])
+
+
 class PttTranslator(threading.Thread):
     """一次按住说话请求：整段音频 → 转写 → 整句翻译。"""
 
     ASR_TIMEOUT = 2.6
     TRANSLATE_REQ_TIMEOUT = 2.6
-    TRANSLATE_BUDGET = 3.8
+    TRANSLATE_BUDGET = 4.5
     HEDGE_DELAY = 0.45
 
     def __init__(self, seq, api_key, pcm, target_lang, system_prompt,
-                 on_result, proxy="", terms_enabled=True, timeout=10.0):
+                 on_result, proxy="", terms_enabled=True, timeout=10.0, src_text=None):
         super().__init__(daemon=True, name=f"koevra-ptt-{seq}")
         self.seq = int(seq)
         self.api_key = (api_key or "").strip()
         self.pcm = pcm or b""
+        self._pre_src = (src_text or "").strip()   # 流式转写已拿到原文时跳过离线转写
         self.target_lang = target_lang or "ja-JP"
         self.system_prompt = system_prompt or ""
         self.on_result = on_result
@@ -361,12 +642,20 @@ class PttTranslator(threading.Thread):
         t0 = time.perf_counter()
         deadline = time.monotonic() + 7.5
         try:
-            src, err = self._transcribe(deadline)
-            if src and not self._cancel.is_set():
-                dst, err = self._translate(src, deadline)
-                ok = bool(dst)
-            elif not src:
-                ok = False
+            if self._pre_src:
+                src = self._pre_src
+                if self.terms_enabled:
+                    src = valorant_terms.clean_asr_zh(src)
+                if not self._cancel.is_set():
+                    dst, err = self._translate(src, deadline)
+                    ok = bool(dst)
+            else:
+                src, err = self._transcribe(deadline)
+                if src and not self._cancel.is_set():
+                    dst, err = self._translate(src, deadline)
+                    ok = bool(dst)
+                elif not src:
+                    ok = False
         except Exception as e:  # noqa: BLE001
             err = f"{type(e).__name__}: {e}"
         log.info("ptt job #%s done ok=%s in %.2fs err=%s", self.seq, ok, time.perf_counter() - t0, err[:120])

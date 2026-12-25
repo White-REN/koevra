@@ -74,10 +74,14 @@ _STATUS = {
 
 class MainWindow(QMainWindow):
     ptt_done = Signal(int, str, str, bool, str)   # 按住说话：seq、中文原文、译文、是否成功、错误
+    ptt_stream_final = Signal(str)                # 按住说话：流式转写 FINAL 原文片段
+    ptt_stream_interim = Signal(str)              # 按住说话：流式转写临时结果（只更新活跃时间）
 
     def __init__(self, cfg, overlay, signals, icon):
         super().__init__()
         self.ptt_done.connect(self._on_ptt_result)
+        self.ptt_stream_final.connect(self._on_ptt_stream_final)
+        self.ptt_stream_interim.connect(self._on_ptt_stream_interim)
         self.cfg = cfg
         self.overlay = overlay                      # 外翻中悬浮窗（中文字幕）
         self.overlay_v = SubtitleOverlay(cfg, "voice")   # 中翻外悬浮窗（外语译文），独立窗口
@@ -144,6 +148,16 @@ class MainWindow(QMainWindow):
         self._ptt_seq = 0              # 每次按下递增；旧请求回调按 seq 丢弃
         self._ptt_job = None           # 当前 PttTranslator 线程
         self._capturing_ptt = False
+        # 按住期间流式转写（gemini-transcribe-live-1）；超时/失败回退离线整段管线
+        self._ptt_stream = None        # PttStreamTranscriber
+        self._ptt_stream_q = None      # 音频块 → 流式转写
+        self._ptt_rec_q = None         # 音频块 → 本地录音（离线兜底）
+        self._ptt_stream_finals = []   # 本次按下累计的 FINAL 片段
+        self._ptt_stream_last_final_at = 0.0
+        self._ptt_stream_last_activity_at = 0.0
+        self._ptt_stream_final_after_release = False
+        self._ptt_stream_release_at = 0.0
+        self._ptt_stream_done = False
         # 字幕记录（04 页）：内存里保存最近的记录，同时追加写 history.jsonl
         self._history = []
         self._history_dirty = True
@@ -181,6 +195,10 @@ class MainWindow(QMainWindow):
         self._ptt_status_timer.setSingleShot(True)
         self._ptt_status_timer.setInterval(1800)
         self._ptt_status_timer.timeout.connect(self._restore_voice_status)
+        # 流式转写：松开尾音结束后每 100ms 补一块静音，让 VAD 在 300ms 后收句
+        self._ptt_silence_timer = QTimer(self)
+        self._ptt_silence_timer.setInterval(100)
+        self._ptt_silence_timer.timeout.connect(self._ptt_silence_tick)
 
         # 字幕记录页在显示时收到新记录：合并 400ms 再刷新列表，避免每句都重建
         self._hist_refresh_timer = QTimer(self)
@@ -3462,6 +3480,16 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
 
+    def _ptt_reset_stream_state(self):
+        self._ptt_stream_finals = []
+        self._ptt_stream_last_final_at = 0.0
+        self._ptt_stream_last_activity_at = 0.0
+        self._ptt_stream_final_after_release = False
+        self._ptt_stream_release_at = 0.0
+        self._ptt_stream_done = False
+        if hasattr(self, "_ptt_silence_timer"):
+            self._ptt_silence_timer.stop()
+
     def _ptt_reset_state(self):
         self._ptt_down = False
         self._ptt_sending = False
@@ -3473,6 +3501,7 @@ class MainWindow(QMainWindow):
         self._ptt_release_at = 0.0
         self._ptt_last_output_at = 0.0
         self._ptt_last_target_at = 0.0
+        self._ptt_reset_stream_state()
         self._cancel_ptt_job()
         if hasattr(self, "_ptt_finish_timer"):
             self._ptt_finish_timer.stop()
@@ -3488,6 +3517,9 @@ class MainWindow(QMainWindow):
         self._ptt_pending = False
         self._ptt_got_output = False
         self._ptt_got_target = False
+        self._ptt_stream_done = True
+        if hasattr(self, "_ptt_silence_timer"):
+            self._ptt_silence_timer.stop()
         self._cancel_ptt_job()
         if hasattr(self, "_ptt_finish_timer"):
             self._ptt_finish_timer.stop()
@@ -3513,7 +3545,10 @@ class MainWindow(QMainWindow):
             self._ptt_sending = False
             self._ptt_tail_until = 0.0
             if self._ptt_pending:
-                self._ptt_collect_timer.start()
+                if self._ptt_stream is not None and not self._ptt_stream_done:
+                    self._ptt_silence_timer.start()   # 继续补静音让流式 VAD 收句
+                else:
+                    self._ptt_collect_timer.start()
         if not self.voice_running or self._voice_input_mode() != "ptt" or self._capturing_ptt:
             self._ptt_was_down = False
             return
@@ -3532,7 +3567,8 @@ class MainWindow(QMainWindow):
         if self._ptt_pending:
             self._finish_ptt_copy(from_new_press=True)   # 上一段还没收尾先复制掉
         self._ptt_status_timer.stop()
-        # 清空采集队列里上一段残留音频
+        self._ptt_reset_stream_state()
+        # 清空采集队列里上一段残留音频（含流式转写队列）
         q = self.voice_q
         if q is not None:
             while True:
@@ -3540,6 +3576,11 @@ class MainWindow(QMainWindow):
                     q.get_nowait()
                 except queue.Empty:
                     break
+        if self._ptt_stream is not None:
+            try:
+                self._ptt_stream.clear_audio()
+            except Exception:
+                pass
         self.voice_buf.clear_visible()
         self.overlay_v.set_placeholder("正在听…")
         self._refresh_overlay()
@@ -3567,11 +3608,81 @@ class MainWindow(QMainWindow):
         self._ptt_tail_until = now + 0.30
         self._ptt_pending = True
         self._ptt_release_at = now
+        self._ptt_stream_release_at = now
+        self._ptt_stream_final_after_release = False
         self._ptt_finish_timer.start()
         if self._voice_state[0] == "ready":
             self._set_voice_status("ready", "翻译中…")
         self.overlay_v.set_placeholder("翻译中…")
         log.info("ptt release")
+
+    def _on_ptt_stream_interim(self, text):
+        if not (self._ptt_down or self._ptt_pending) or self._ptt_stream_done:
+            return
+        self._ptt_stream_last_activity_at = time.time()
+
+    def _on_ptt_stream_final(self, text):
+        if not (self._ptt_down or self._ptt_pending) or self._ptt_stream_done:
+            return
+        text = (text or "").strip()
+        if not text:
+            return
+        now = time.time()
+        self._ptt_stream_finals.append(text)
+        self._ptt_stream_last_final_at = now
+        self._ptt_stream_last_activity_at = now
+        if self._ptt_pending and self._ptt_stream_release_at and now >= self._ptt_stream_release_at - 0.05:
+            self._ptt_stream_final_after_release = True
+        log.info("ptt stream fragment #%d: %r", len(self._ptt_stream_finals), text[:60])
+
+    def _ptt_silence_tick(self):
+        if not self._ptt_pending or self._ptt_stream is None or self._ptt_stream_done:
+            self._ptt_silence_timer.stop()
+            return
+        if self._ptt_sending or time.time() < self._ptt_tail_until:
+            return
+        self._ptt_stream.push_silence()
+
+    def _ptt_stream_finish(self):
+        """流式转写收齐原文：直接用原文起翻译，不再等离线转写。"""
+        if not self._ptt_pending or self._ptt_stream_done:
+            return
+        self._ptt_silence_timer.stop()
+        src = "".join(self._ptt_stream_finals).strip()
+        self._ptt_stream_finals = []
+        if not src:
+            self._ptt_stream_fallback()
+            return
+        self._ptt_stream_done = True
+        target = self.cfg.get("voice_target", "ja-JP")
+        if self._terms_enabled(target):
+            src = valorant_terms.clean_asr_zh(src)
+        self._ptt_sending = False
+        self._ptt_tail_until = 0.0
+        self._ptt_collect_timer.stop()
+        prompt = self._prompt_with_terms(
+            self.cfg.get("voice_prompts", {}).get(target, ""), target)
+        job = PttTranslator(
+            self._ptt_seq, self.cfg.get("api_key", ""), b"", target, prompt,
+            on_result=self._emit_ptt_result,
+            proxy=self.cfg.get("proxy", ""),
+            terms_enabled=self._terms_enabled(target),
+            src_text=src,
+        )
+        self._ptt_job = job
+        job.start()
+        log.info("ptt stream -> translate #%d: %r", self._ptt_seq, src[:80])
+
+    def _ptt_stream_fallback(self):
+        """流式转写没赶上（断线/超时/无原文）：用本地录音回退现在的离线整段管线。"""
+        if not self._ptt_pending or self._ptt_stream_done:
+            return
+        self._ptt_stream_done = True
+        self._ptt_silence_timer.stop()
+        log.warning("ptt stream fallback to offline #%d (finals=%d)",
+                    self._ptt_seq, len(self._ptt_stream_finals))
+        self._ptt_stream_finals = []
+        self._ptt_send_recorded()
 
     def _ptt_send_recorded(self):
         """尾音收齐后：取整段录音 → 本地能量/时长检查 → 提交离线转写 + 整句翻译。"""
@@ -3642,6 +3753,8 @@ class MainWindow(QMainWindow):
         self._ptt_pending = False
         self._ptt_sending = False
         self._ptt_tail_until = 0.0
+        self._ptt_stream_done = True
+        self._ptt_silence_timer.stop()
         self._ptt_finish_timer.stop()
         self._ptt_collect_timer.stop()
         self._cancel_ptt_job()
@@ -3654,11 +3767,25 @@ class MainWindow(QMainWindow):
             self._ptt_status_timer.start()
 
     def _check_ptt_finish(self):
-        # 只做兜底：请求线程内部有超时，正常情况下会通过 ptt_done 回调结束
+        # 流式转写等待定稿 / 回退离线；翻译线程内部有超时，外层只做 22s 兜底
         if not self._ptt_pending:
             self._ptt_finish_timer.stop()
             return
-        if time.time() - self._ptt_release_at >= 22.0:
+        now = time.time()
+        if self._ptt_stream is not None and not self._ptt_stream_done and not self._ptt_down:
+            rel = self._ptt_stream_release_at
+            if self._ptt_stream_finals:
+                if self._ptt_stream_final_after_release:
+                    if now - self._ptt_stream_last_activity_at >= 0.15:
+                        self._ptt_stream_finish()
+                        return
+                elif rel and now - rel >= 0.50 and now - self._ptt_stream_last_activity_at >= 0.20:
+                    self._ptt_stream_finish()
+                    return
+            if rel and now - rel >= 1.35:
+                self._ptt_stream_fallback()
+                return
+        if now - self._ptt_release_at >= 22.0:
             log.warning("ptt timeout seq=%s", self._ptt_seq)
             self._ptt_fail("翻译超时，请重试")
 
@@ -3668,6 +3795,8 @@ class MainWindow(QMainWindow):
         self._ptt_pending = False
         self._ptt_sending = False
         self._ptt_tail_until = 0.0
+        self._ptt_stream_done = True
+        self._ptt_silence_timer.stop()
         self._ptt_finish_timer.stop()
         self._ptt_collect_timer.stop()
         self.voice_buf.finalize()
@@ -3732,17 +3861,53 @@ class MainWindow(QMainWindow):
                 self._start_voice_session()
                 self._set_voice_status("connecting", "连接中…")
 
+    def _ptt_stream_enabled(self):
+        return bool(self.cfg.get("ptt_stream", True)) and self._voice_input_mode() == "ptt"
+
+    def _stop_ptt_stream(self):
+        stream = self._ptt_stream
+        self._ptt_stream = None
+        if stream is not None:
+            try:
+                stream.stop()
+            except Exception:
+                pass
+
     def _start_ptt_session(self):
-        """按住说话后端：不需要 Live 连接，只需要麦克风采集 + 本地录音队列。"""
+        """按住说话后端：麦克风采集 + 常驻流式转写会话（失败走本地录音离线兜底）。"""
         target = self.cfg.get("voice_target", "ja-JP")
         bridge = AppSignals()
         bridge.error.connect(self._on_voice_error)
         bridge.level.connect(self._on_voice_level)
         self._voice_sig = bridge
         self._voice_client = None
-        self.voice_q = queue.Queue(maxsize=300)   # 最多缓冲约 30 秒按住音频
-        log.info("voice ptt backend start: target=%s mic=%s", target,
-                 self.cfg.get("voice_mic_key", "") or "(默认输入)")
+        self._stop_ptt_stream()
+        self._ptt_rec_q = queue.Queue(maxsize=300)   # 最多缓冲约 30 秒按住音频
+        self._ptt_stream_q = None
+        self.voice_q = self._ptt_rec_q
+        if self._ptt_stream_enabled():
+            try:
+                from ptt_translator import AudioTee, PttStreamTranscriber
+                vocab = list(valorant_terms.asr_vocab_zh()) if self._terms_enabled(target) else []
+                self._ptt_stream_q = queue.Queue(maxsize=500)
+                self.voice_q = AudioTee(self._ptt_rec_q, self._ptt_stream_q)
+                self._ptt_stream = PttStreamTranscriber(
+                    self.cfg.get("api_key", ""), self._ptt_stream_q, vocab=vocab,
+                    on_final=lambda t: self.ptt_stream_final.emit(t or ""),
+                    on_interim=lambda t: self.ptt_stream_interim.emit(t or ""),
+                    on_status=lambda st: log.info("ptt stream status: %s", st),
+                    proxy=self.cfg.get("proxy", ""),
+                )
+                self._ptt_stream.start()
+                log.info("voice ptt stream start: model=%s vocab=%d", self._ptt_stream.model, len(vocab))
+            except Exception as e:  # noqa: BLE001
+                log.warning("voice ptt stream init failed: %s", e)
+                self._ptt_stream = None
+                self._ptt_stream_q = None
+                self.voice_q = self._ptt_rec_q
+        log.info("voice ptt backend start: target=%s mic=%s stream=%s", target,
+                 self.cfg.get("voice_mic_key", "") or "(默认输入)",
+                 "on" if self._ptt_stream is not None else "off")
         self._voice_capture = self._make_voice_capture(bridge)
         self._voice_capture.start()
         # 后台预热到 Gemini 的代理长连接：第一次按住说话也不用等 TLS 握手
@@ -3781,6 +3946,7 @@ class MainWindow(QMainWindow):
 
     def _stop_voice_session(self):
         self._cancel_ptt_job()
+        self._stop_ptt_stream()
         for obj in (self._voice_client, self._voice_capture):
             try:
                 if obj is not None:
@@ -3791,6 +3957,8 @@ class MainWindow(QMainWindow):
         self._voice_capture = None
         self._voice_sig = None
         self.voice_q = None
+        self._ptt_rec_q = None
+        self._ptt_stream_q = None
 
     def _voice_is_current(self):
         return self._voice_sig is not None and self.sender() is self._voice_sig

@@ -182,6 +182,7 @@ DEFAULTS = {
     "voice_mic_key": "",       # 语音输入用哪个麦克风（空 = 系统默认输入）
     "voice_input_mode": "ptt", # 中文→外语触发方式：ptt 按住说话（松开复制到剪贴板）/ continuous 常开连续翻译
     "ptt_key": 0x77,           # 按住说话的全局触发键（Windows 虚拟键码，默认 F8=0x77）
+    "ptt_stream": True,        # 按住说话：按住期间流式转写（gemini-transcribe-live-1），失败/超时回退离线转写
     "voice_prompts": {},       # 各目标语言的翻译提示词
     "sub_threshold": 0,        # 字幕方向收音阈值（电平百分比 0-80，0=关闭；低于阈值不送去翻译）
     "voice_threshold": 0,      # 语音输入方向麦克风阈值（电平百分比 0-80，0=关闭）
@@ -317,6 +318,7 @@ def load_config():
     cfg["finalizer_prompt"] = fp.strip() if isinstance(fp, str) else ""
     cfg["proxy"] = str(cfg.get("proxy") or "").strip()
     cfg["valorant_terms"] = bool(cfg.get("valorant_terms", True))
+    cfg["ptt_stream"] = bool(cfg.get("ptt_stream", True))
     return cfg
 
 
