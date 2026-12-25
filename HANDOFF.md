@@ -24,7 +24,7 @@ C:\Users\r6952\AppData\Local\Programs\Python\Python313\python.exe app.py
 ```
 
 - 源码版配置：项目目录 `config.json`；日志：项目目录 `valo.log`
-- 安装版：`installer\output\KOEVRA-1.2.0-Setup.exe`（93.2 MB，97,757,599 字节，SHA-256 `225247cc…05334af1`）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
+- 安装版：`installer\output\KOEVRA-1.2.0-Setup.exe`（93.3 MB，97,821,417 字节，SHA-256 `bca624f6…5305adb59`）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
 - 隐藏自检：`KOEVRA.exe --selftest` → 写 `<数据目录>\selftest.json`（窗口标题、数据目录、场景项、音频设备数、假名注音、overlay 尺寸）
 
 ## 3. 打包
@@ -40,7 +40,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 
 **打包踩过的坑（务必注意）**：
 
-1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.2.0 = 97,817,713 字节，2026-12-25 15:30 重打，含 Raw Input 触发键 + 字幕行数只限译文/原文独立开关 + 外翻中整句重译层 + Gemini 连接显式代理 + 中翻外术语特化（外翻中干净输入）+ 字幕记录渲染优化/原文定稿校正 + 按住说话流式转写（gemini-transcribe-live-1 常驻）+ 离线兜底 + keep-alive 连接池 + 对冲翻译 + 扩展识别词表 + 切页截图动画；SHA-256 `6f856d34…9c5174ad`）和日志里的 `Successful compile`。
+1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.2.0 = 97,821,417 字节，2026-12-25 15:50 重打，含 Raw Input 触发键 + 字幕行数只限译文/原文独立开关 + 外翻中整句重译层及输出清洗/不串句 + Gemini 连接显式代理 + 中翻外术语特化（外翻中干净输入）+ 字幕记录渲染优化/原文定稿校正 + 按住说话流式转写（gemini-transcribe-live-1 常驻）+ 离线兜底 + keep-alive 连接池 + 对冲翻译 + 扩展识别词表 + 切页截图动画；SHA-256 `bca624f6…5305adb59`）和日志里的 `Successful compile`。
 2. 校验安装包完整性：文件末尾附近应能找到 `Inno Setup Setup Data` 标识（`data.rfind(...)` 在 size-1.5MB 左右，> 0 即完整）。
 3. 沙箱**禁止**运行安装包做静默安装测试（`/VERYSILENT` 会被安全策略拦截），只能靠 ISCC 成功 + 结构检查 + 打包版 `--selftest`；最终“双击下一步装完启动”需要用户确认。
 4. `build.py` 清理 `build/` 和 `dist/KOEVRA`，不会自动删旧安装包——打完手动删上一版 `installer/output/KOEVRA-*.exe`。
@@ -186,6 +186,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - 外翻中恢复干净模型输入（用户反馈加术语特化后外翻中效果差）：术语特化收窄为**仅中翻外**——`_terms_enabled(target)` 对 `zh-CN/zh` 恒返回 False，`_start_sub` 的 `GeminiLiveClient` 直接传 `cfg["system_prompt"]`、`_sub_finalizer_prompt()` 只返回自定义/场景 `FINALIZER_PROMPTS`（不再 `_prompt_with_terms` 追加 1250 字术语表）、`_apply_glossary()` 删除 `normalize_zh` 只保留用户手动 glossary、`TranscribeLiveClient` 去掉 `terms_enabled` 与 `ASR_CUSTOM_VOCAB`，固定只带 27 个 `BASE_ASR_VOCAB` 基础报点词（不再注入 154 词特化表）；外层 `_prompt_with_terms/`_terms_prompt` 传 `zh-CN` 时返回原文；中翻外（PTT/常开）的术语表提示词、96 词识别、译文校正与开关保持不变；设置页开关改名为「启用无畏契约术语特化（中翻外）」并更新说明。
 - 中翻外按住说话提速与识别增强（用户反馈速度太慢、中文识别一般）：日志分析旧版转写 2–5s + 翻译常 4s 超时后才回退（总 3.9–8.7s），根因是每次请求都新建 TLS 连接（每句两次）且翻译串行等待超时；`ptt_translator.py` 新增 `HttpPool` keep-alive 连接池（预热/复用/自动重连），`_translate` 改为对冲请求（主模型 0.45s 后并行备模型，先到先用），超时与总预算收紧（ASR 2.6s、翻译单请求 2.6s/预算 3.8s、job 7.5s）；`app.py` 启动与 `_start_ptt_session` 后台 warm 连接，`_on_proxy_changed` 清空连接池；`valorant_terms.py` 中文 ASR 词表扩到 189 词并新增 `clean_asr_zh()` 纠正明显同音误听；PTT 尾音 0.35→0.30s、收齐定时 120→70ms、轮询 35→25ms。实测端到端松开→剪贴板 2.9–4.4s（预热后），TTS 6 句识别/翻译基本全对。
 - 中翻外按住说话接入流式转写：新增 `PttStreamTranscriber`（`gemini-transcribe-live-1` 常驻会话、VAD 300ms、189 词中文词表、10s 静音心跳、断线重连不清队列、`interimInputTranscription`/`inputTranscription` 回调）与 `AudioTee`（音频块同时进本地录音与流式队列）；`main_window.py` 新增 `ptt_stream_final/interim` 信号、`_ptt_silence_timer`（100ms 补静音块）、`_on_ptt_stream_*`、`_ptt_stream_finish/_fallback`，`_check_ptt_finish` 在松开后按“收到 FINAL + 活跃静止 0.15s”或 1.35s 超时回退/累计片段完成；`_ptt_press/_ptt_release/_ptt_reset_state/_ptt_abort_pending/_ptt_fail/_finish_ptt_copy` 同步清理流式状态；`_stop_voice_session` 停止流式线程；`config.py` 加 `ptt_stream` 默认 true；`PttTranslator` 加 `src_text` 直译模式、翻译总预算放宽至 4.5s。实测 4 条 TTS 端到端 1.02–2.53s，识别/译文全对；单测覆盖流式成功、超时回退、无原文回退、松开前已 FINAL、关闭开关五条路径；打包版 --selftest 通过。
+- 外翻中整句重译“洗干净”：历史记录发现两类脏输出——① `Okay.` / `了解。` 这类短回答被模型当成对助手说的话，回“好的，请发送你需要翻译的原文。”；② 噪声/短词被脑补成游戏信息（`PC`→“中路有人”、`寝ている`→“死了”）。`sub_finalizer.py` 的 `_build_body` 改为把原文包在 `<原文>…</原文>` 里并明确只翻译不要回应；`FINALIZER_SUFFIX` 与 `config.py` 的 `FINALIZER_PROMPTS` 增加“原文只是待翻译内容、不要回话/解释/加引号标签原文、按字面译不脑补、只有明确报点才用报点说法”；新增 `sanitize_translation()` 剥标签/引号/代码块/多行解释、清连续标点和行首标点，拒绝助手口吻（`_META_RE`）与残留假名/韩文输出，`_translate` 对 invalid 只把该模型加入本轮跳过（不冷却），换链上下一个。`main_window.py`：`_sub_on_live_target` 不再把实时片段并入 pending 句槽（避免下一句预览混进上一句）；`_on_asr_final` 2.5s 内同文 FINAL 去重；`_sub_commit_entry/_sub_fallback_commit` 也走 `sanitize_translation`。实测 3.1/3.5-flash-lite：`了解。→收到。`、`Okay.→好的。`、`寝ている。→在睡觉。`、`ザック→扎克`，不再回话/脑补。
 - 悬浮窗清空/停止辅助：`_clear_overlay_displays(placeholders=False, keep_totals=())` 清两路 `buf/voice_buf`（`keep_totals` 指定的方向保留 `total_dst`）、清内容和预览并隐藏两窗；`_clear()` 调它时传 `placeholders=True`（运行中的方向回到「待命」），`_stop_*` 传 `placeholders=False`（两窗直接收起）。
 - 悬浮窗待命提示：`_start_sub/_start_voice` 时给对应窗口 `set_placeholder("待命")`，第一句字幕出来自动替换；`_stop_*`、状态/错误回调里清空（`set_placeholder("")`）；`_clear()` 清掉两路缓冲/内容/预览后，按运行标志把正在翻译的方向重新设为 `set_placeholder("待命")`（`self.running` → `overlay`，`self.voice_running` → `overlay_v`），已停止的方向传 `""` 保持隐藏
 - 发布前 debug 修复：托盘「显示/隐藏字幕」再显示时把待命窗口也考虑进去（`_items or _placeholder or not locked`）；字幕记录页改为首次进入 04 页时才建列表（`_load_to_ui` 不再预渲染，启动更快、`_history_dirty` 初始 True 进页即刷新）

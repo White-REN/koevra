@@ -28,7 +28,8 @@ from overlay import SubtitleOverlay
 from ptt_translator import PttTranslator
 from signals import AppSignals
 from subtitle import SubtitleBuffer, tidy_japanese
-from sub_finalizer import FINALIZER_SUFFIX, AudioFanout, SentenceFinalizer, TranscribeLiveClient
+from sub_finalizer import (FINALIZER_SUFFIX, AudioFanout, SentenceFinalizer, TranscribeLiveClient,
+                           sanitize_translation)
 from theme import (
     ACCENT, DANGER, OK, PAGE_PAD, SIDEBAR_W, STROKE_SOFT, TEXT,
     TEXT_2, TEXT_3, WARN, font_mono, font_ui,
@@ -2581,19 +2582,14 @@ class MainWindow(QMainWindow):
                 break
 
     def _sub_on_live_target(self, frag):
-        """实时译文片段：如果有等待整句结果的句子就并入它，否则作为下一句的临时预览。"""
+        """实时译文片段：只进当前预览缓冲（下一句的临时预览），不并入已经在等待整句结果的句槽，
+        避免上一句还没重译完时把下一句的实时译文混进上一句。"""
         frag = frag or ""
         if not frag:
             return
-        if self._sub_entries and self._sub_entries[-1].get("status") == "pending":
-            e = self._sub_entries[-1]
-            e["live"] = (e.get("live") or "") + frag
-            if len(e["live"]) > 1200:
-                e["live"] = e["live"][-800:]
-        else:
-            self._sub_live_cur += frag
-            if len(self._sub_live_cur) > 1200:
-                self._sub_live_cur = self._sub_live_cur[-800:]
+        self._sub_live_cur += frag
+        if len(self._sub_live_cur) > 1200:
+            self._sub_live_cur = self._sub_live_cur[-800:]
 
     def _sub_src_tail(self):
         """底部原文小字：整句层开启时优先用专用转写定稿的原文（会被校正、更完整），
@@ -2630,7 +2626,7 @@ class MainWindow(QMainWindow):
         return lines, cur
 
     def _sub_commit_entry(self, entry, text):
-        text = (text or "").strip()
+        text = sanitize_translation(text)
         if not text or entry.get("status") != "pending":
             return False
         entry["final"] = text
@@ -2645,7 +2641,7 @@ class MainWindow(QMainWindow):
         """整句层失败/超时/被限流：沿用实时译文收尾，不让这一句消失。"""
         if entry.get("status") != "pending":
             return False
-        text = (entry.get("live") or "").strip()
+        text = sanitize_translation(entry.get("live") or "")
         if not text:
             try:
                 self._sub_entries.remove(entry)
@@ -2668,9 +2664,11 @@ class MainWindow(QMainWindow):
             text = " ".join(text.split())
         if not text:
             return
+        now = time.time()
         if self._sub_entries:
             last = self._sub_entries[-1]
-            if last.get("status") == "pending" and last.get("src") == text:
+            # 同一句被转写模型重复触发（或重复的短报点紧挨着）：短时间内的同文定稿不重复出字幕
+            if last.get("src") == text and now - float(last.get("t0", 0)) < 2.5:
                 return
         pre = self._sub_live_cur.strip()
         self._sub_live_cur = ""
