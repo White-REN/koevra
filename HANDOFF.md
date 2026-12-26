@@ -1,8 +1,42 @@
 # KOEVRA 交接文档（Handoff）
 
-> 生成时间：2026-12-23 · 当前版本 **v1.2.0**（03 页触发键按钮移到分段左侧） · 项目目录 `C:\Users\r6952\Desktop\Project\valo-translator`
+> 最后更新：2026-12-26 23:05 · 当前版本 **v1.2.0** · 项目目录 `C:/Users/r6952/Desktop/Project/valo-translator` · 功能最新提交 `43c6b7b`（文档更新见 git log）
 
 ---
+
+## 0. 当前交接摘要（2026-12-26 23:05 更新）
+
+**最新交付与仓库状态**
+- 安装包：`installer\output\KOEVRA-1.2.0-Setup.exe`，**97,851,542 字节**，SHA-256 `940cdba1fcf6f64bc8431dcceb81f791e9cfbdaf35380b98ae9f5a844f1b561d`，2026-12-26 17:03 构建；打包版 `--selftest` 通过（`ok:true`、`chat_ocr_card:true`）。
+- 功能最新提交 `43c6b7b Remove chat region selection hotkey`（本文档更新提交见 `git log`）。最近提交链：`8132255`（聊天框设置移 02 页 + 系统/广播过滤）→ `4d695a6`（聊天区镜像可见消息）→ `f6c8a5d`（悬浮窗上下分区）→ `db627b3`（聊天框 OCR）→ `4bdc6c9`（字幕连续排版铺满固定框）。
+- 打包环境注意：23:05 仍观察到两个残留的 `KOEVRA-1.2.0-Setup.exe` / `.tmp` 进程占用 `installer\output` 输出文件（用户安装窗口/残留，不要随意结束）；若 ISCC 报文件占用，等用户关闭或用 `/O<dir>` `/F<filename>` 输出新文件并告知新路径。当前 `installer\output` 只有最新 17:03 安装包。
+
+**当前外翻中（字幕）关键行为**
+- 整句重译模型链：`gemini-3.1-flash-lite`（thinkingBudget 0）→ `3.5-flash-lite`（thinkingLevel MINIMAL）→ `3.1-flash-lite-preview` → `3-flash-preview`；原文用 `<原文>...</原文>` 包裹并明确只翻译不回应；`sanitize_translation()` 清标签/引号/代码块/多行解释、拒绝助手口吻与假名/韩文残留（invalid 只本轮跳过不冷却）；提示词强调字面翻译、不脑补游戏信息。
+- 字幕框：`styles[kind].overlay_width` 为**固定预设框宽**（480–1200 滑块）；`_flow_text()` 把多句语音译文接成一段，句间缺标点补「。」+ 两个空格，整段按框宽换行铺满；`max_lines` 只限制译文视觉行，淘汰最旧行保留最新；原文小字仍独立 1 行。旧的盒宽自适应/auto_width 已彻底移除（旧配置键加载时忽略）。
+- 悬浮窗上下分区：`overlay.set_content()` 上方语音字幕（+原文小字）；`overlay.set_chat(lines)` 下方聊天区（同 QWidget 内 `chat_divider`+`chat` item，细分隔线、聊天文字偏冷浅蓝 `QColor(205,224,255,238)`，最多 `min(CHAT_MAX_LINES=3, max_lines)` 视觉行、没聊天自动收起、预览隐藏聊天）；整个窗口一起拖动/宽度/字号/背景/清空/显隐，高度变化底边固定向上长。
+- 聊天框识别（`chat_ocr.py`）：02 页独立卡片（**无热键**：`btn_chat_region` 点一下 → 全屏半透明遮罩 → 拖动鼠标 → 松开鼠标保存，Esc/右键取消；仅主屏，游戏需无边框/窗口化全屏）。`CHAT_PROMPT` 只取玩家聊天并明确忽略系统/自动广播；`_parse_messages` 再经 `_is_system_or_broadcast` 按前缀（システム/系统/系統/ブロードキャスト/广播/播報/播报/System/Broadcast）与内容特征（が…敵を…発見、投票、投降、发现了敌人 等）二次过滤，含广播前缀被模型错翻成 `[队伍]` 的兜底。
+- 触发机制：仅 `running && chat_ocr_enabled && chat_region && 非框选` 时 `_chat_poll_timer` 每 **400ms** 抓框选区域（QScreen.grabWindow 整屏裁剪、DPI 换算）→ 64×32 灰度签名与基线对比（|Δ|≥18 的格数 ≥4 才算变化，忽略光标闪烁）→ 变化后需稳定 **0.45s** 且距上次请求 **≥4s** 才发请求；同一时刻仅一个请求（busy 跳过轮询）；抓裁剪图放大/缩到最长边 ≤1600 编码 PNG → `ChatOcrThread` 调 `gemini-3.5-flash-lite`（JSON，失败/限流回退 `gemini-3.1-flash-lite`）；`_chat_seq` 丢弃过期结果。
+- 配额：`model_quota.py` 每模型 **13 RPM / 480 次滚动 24h**（整句重译与聊天识别共用；`SentenceFinalizer._translate` 请求前 `acquire(timeout=1.5)`）；聊天识别另有 **8 RPM / 250 次滚动 24h** 软上限；429 冷却 60s（或更长）、503 冷却 20s；`chat_ocr` 解析失败会回退下一个模型。
+- 聊天区显示：`_on_chat_ocr_done` 把本次 OCR 结果当作**当前聊天框可见玩家消息的镜像**，生成 `[聊天] {dst}` 列表（最多 8 条）整体替换 `_chat_lines`（不再 append-only）：消息滚出/聊天框清空/测试消息消失时对应译文立即消失；合法空结果清空聊天区并收起下半区；`_chat_seen` 只用于日志去重、不拦再次显示；`_refresh_overlay` 调 `overlay.set_chat()`；`_clear_overlay_displays` 清两窗聊天区；`_chat_reset_track` 在 `_start_sub/_stop_sub` 清空并 `_chat_seq += 1`。
+- 界面：02 页改为页头固定 + 下方 `SmoothScrollArea`（`scrollBody02`），聊天卡片位于配置卡与电平/会话卡之间；05 设置页已移除聊天识别卡；`app.py --selftest` 校验 `chk_chat_ocr` / `btn_chat_region` 存在且无 `btn_chat_key`。其余保留：03/PTT 流式转写+离线回退、中翻外术语特化（外翻中干净输入）、显式代理、04 记录渲染、01/04/05 页面。
+
+**当前安装版实机配置快照（`%LOCALAPPDATA%\KOEVRA\config.json`，23:05 读取，不含 Key 明文）**
+- `chat_ocr_enabled=true`，`chat_region=[5, 1070, 575, 356]`；`scenario=game`；`device_key=loopback:扬声器 (Steam Streaming Speakers) [Loopback]`；`voice_input_mode=ptt`，`ptt_key=5`（鼠标侧键 1）；`sub_finalizer=true`，`valorant_terms=true`；`proxy=""`（自动探测）。
+- `styles.sub={font_size:15, max_lines:3, bg_opacity:36, overlay_width:594, show_source:true, furigana:true}`；`styles.voice={font_size:20, max_lines:2, bg_opacity:32, overlay_width:647, show_source:true, furigana:true}`（用户实机调过的值；测试/截图前先备份 config.json / history.jsonl，不要拿默认值覆盖）。
+- 当天实机：16:17–17:02 有运行（最后日志 17:02 已停止）；聊天 OCR 累计 93 次请求；`history.jsonl` 12-26 共 143 条。
+
+**最近验证**
+- 聊天 OCR API 实测（模拟 640×220 聊天图，4 行中·日·英混合）：2.9s 返回 4 条原文+中文译文全对；`_parse_messages`/系统广播过滤单测：6 条日志原例系统/广播全过滤、5 条玩家聊天全保留。
+- 离屏测试：悬浮窗上下分区 items 顺序 `dst,src,chat_divider,chat`、语音行不含聊天、聊天行 `[聊天]` 前缀、`max_lines=1` 聊天 1 行、无语音只有聊天不画分隔线、预览隐藏聊天、清空还原高度底边不变；聊天镜像 A/B→只 B→空 清空/收起生效；RegionSelector 无热键拖框坐标与 Esc/右键取消；02 页滚动区域与控件归属；真实屏幕抓图/灰度签名/PNG 编码；`py_compile *.py`；打包版 `--selftest` 通过。
+
+**已知问题 / 建议下一步**
+1. **优先修**：`gemini-3.5-flash-lite` 偶尔返回顶层 JSON 数组（日志 `invalid json: [` 4 次；如 `[{"src":"...","dst":"..."}]` 或 `[]`），`_parse_messages` 目前只接受 `{"messages":[...]}`，会判 invalid 后回退 3.1（有时也返回数组而失败）。建议 `_parse_messages` 兼容顶层 list（对象元素 / `[src,dst]` 与字段别名）、空数组，并让 invalid 时同模型重试 1 次再回退；可减少 `chat ocr failed` 与延迟。
+2. 聊天 OCR 偶发 HTTP 500/503（日志 1 次 503），现有冷却+回退可自愈；若频繁可检查代理/配额，勿把聊天请求并发化。
+3. 系统/广播过滤发生在 OCR 结果层：聊天框出现系统/广播时像素变化仍可能先花 1 次请求（无法在请求前知道文字）；结果过滤后不会显示，只有系统/广播时聊天区会清空收起。若要求零请求需本地图标/颜色识别，暂未做。
+4. 夜间日志（16:50–17:02）仍有 PTT 流式连接 `1011 Deadline expired` 3 次自动重连、`capture stalled` 1 次自动重启，均自愈；关注后续频率。
+5. 仍未做：本地声纹区分说话人；聊天识别只支持主屏、不写 04 字幕记录、不复制剪贴板；游戏热键（PTT）权限问题仍需用户点「管理员重启」；`valorant_terms` 表未跟 2026 新特工/枪械更新；安装包静默覆盖流程未自动化验证。
+6. 次要 UI 文案：`README` 里“02/03/04/05”与 `HANDOFF` 第 9 节旧的“设置页序号 04”描述已历史遗留，最新以第 0 节为准。
 
 ## 1. 这是什么
 
@@ -51,8 +85,8 @@ python build.py --app-only   # 只出 dist/KOEVRA
 |---|---|
 | `app.py` | 入口：`setup_logging()`（RotatingFileHandler → `APP_DIR/valo.log`）、`make_icon()`（读 `assets/KOEVRA.png`）、`--selftest`、建窗口 |
 | `config.py` | 默认配置 / 加载归一化 / 保存；`APP_DIR`（冻结态 `%LOCALAPPDATA%\KOEVRA`）、`resource_dir()`（冻结态 `sys._MEIPASS`）；`DEFAULT_PROMPTS`（game/live/video）、`SCENES`、`VOICE_LANGS`、`DEFAULT_VOICE_PROMPTS`（ja/en/ko，按目标语言）；`STYLE_KEYS`/`STYLE_DEFAULTS`/`STYLE_TARGETS`（字幕样式：`sub` 外翻中 / `voice` 中翻外 各一套，`_norm_style()` 归一化） |
-| `main_window.py`（~2560 行） | 全部界面与业务：侧边栏 5 页、控件、状态机、启停、设备列表、配置回调、字幕记录、托盘 |
-| `overlay.py` | 字幕悬浮窗 `SubtitleOverlay(cfg, kind="sub"|"voice")`：**每个方向一个独立窗口**（`MainWindow` 持有 `overlay`=外翻中、`overlay_v`=中翻外）。内容接口 `set_content(lines, dst_cur, src_tail)`（`set_voice_content` 是兼容别名）；样式只取 `cfg["styles"][kind]`（`_style()`，旧平铺配置回退顶层）；**行数硬约束（只限译文）**：`max_lines` = 译文最多显示的视觉行数（自动换行计入，假名附在同一行内不另计），`_wrap_plain()` 用 `QTextLayout(WrapAtWordBoundaryOrAnywhere)` 精确拆视觉行，译文行超出从最旧的行丢、保留最新（`dst_rows[-dst_budget:]`，`dst_budget = max_lines`）；原文小字由 `show_source` 开关单独控制、最多 1 行、不占 `max_lines` 额度，超出保留末尾并加 `…`（`_ellipsis_tail` / `_ellipsis_ruby_row`）；纯文本与假名行都按算好的视觉行逐行绘制（不再用 `drawText` 自己换行），窗口高度因此有上限：`_fonts()` 按本窗口字号，`_layout()` 按 kind 出 `dst/src`（外翻中，src 支持 ruby）或 `vdst_ruby/vdst/vsrc`（中翻外：译文是日语且 voice 样式 `furigana` 开、`cfg["voice_target"]=="ja-JP"` 时走 `vdst_ruby`——`_voice_ruby()` 判断，用按 dst 字号缩放的 `f_ruby_dst`，`_paint_ruby` 通用化支持 base/ruby 透明度参数；否则纯文本 `vdst`，vsrc 中文原话纯文本），`_recalc()` 用本窗口宽度/透明度；`set_preview(preview)` 只接受 `kind` 为空或等于自己 kind 的预览；位置 `overlay_x/y`（sub）与 `voice_overlay_x/y`（voice），首次默认水平居中、离屏底 130px（voice 再高 170px，避免两窗口重叠），拖动松手发 `geometry_changed(x, y, w)`；`apply_style()` 重排；`set_placeholder(text)` 待命占位（如「待命」）：`_placeholder` 非空且无实录条目/预览时窗口显示居中呼吸小字（`placeholder_t` 1500ms 循环），`_sync_visibility()` 把 `_placeholder` 也算作可见条件，有实录内容自动让位，传空清除 |
+| `main_window.py`（~4386 行） | 全部界面与业务：侧边栏 5 页、控件、状态机、启停、设备列表、配置回调、字幕记录、托盘 |
+| `overlay.py` | 字幕悬浮窗 `SubtitleOverlay(cfg, kind="sub"|"voice")`：**每个方向一个独立窗口**（`MainWindow` 持有 `overlay`=外翻中、`overlay_v`=中翻外）。内容接口 `set_content(lines, dst_cur, src_tail)`（`set_voice_content` 是兼容别名）；样式只取 `cfg["styles"][kind]`（`_style()`，旧平铺配置回退顶层）；**行数硬约束（只限译文）**：`max_lines` = 译文最多显示的视觉行数（自动换行计入，假名附在同一行内不另计），`_wrap_plain()` 用 `QTextLayout(WrapAtWordBoundaryOrAnywhere)` 精确拆视觉行，译文行超出从最旧的行丢、保留最新（`dst_rows[-dst_budget:]`，`dst_budget = max_lines`）；原文小字由 `show_source` 开关单独控制、最多 1 行、不占 `max_lines` 额度，超出保留末尾并加 `…`（`_ellipsis_tail` / `_ellipsis_ruby_row`）；纯文本与假名行都按算好的视觉行逐行绘制（不再用 `drawText` 自己换行），窗口高度因此有上限：`_fonts()` 按本窗口字号，`_layout()` 按 kind 出 `dst/src`（外翻中，src 支持 ruby）或 `vdst_ruby/vdst/vsrc`（中翻外：译文是日语且 voice 样式 `furigana` 开、`cfg["voice_target"]=="ja-JP"` 时走 `vdst_ruby`——`_voice_ruby()` 判断，用按 dst 字号缩放的 `f_ruby_dst`，`_paint_ruby` 通用化支持 base/ruby 透明度参数；否则纯文本 `vdst`，vsrc 中文原话纯文本），`_recalc()` 用本窗口宽度/透明度；`set_preview(preview)` 只接受 `kind` 为空或等于自己 kind 的预览；位置 `overlay_x/y`（sub）与 `voice_overlay_x/y`（voice），首次默认水平居中、离屏底 130px（voice 再高 170px，避免两窗口重叠），拖动松手发 `geometry_changed(x, y, w)`；`apply_style()` 重排；`set_placeholder(text)` 待命占位（如「待命」）：`_placeholder` 非空且无实录条目/预览时窗口显示居中呼吸小字（`placeholder_t` 1500ms 循环），`_sync_visibility()` 把 `_placeholder` 也算作可见条件，有实录内容自动让位，传空清除；2026-12-26 增 `_flow_text()` 连续排版（句间「。」+两空格铺满固定框宽）、`_chat_lines/set_chat()` 下方聊天分区（`chat_divider`+`chat`，上限 `min(3,max_lines)` 行，与语音同窗整体移动） |
 | `furigana.py` | SudachiPy 分词取读音 → `(base, ruby)` 片段；不可用时退化纯文本 |
 | `subtitle.py` | `SubtitleBuffer`：流式片段拼接、断句（`SENT_END` 含 `。！？!?….`）、`max_lines`、`tidy`（仅日语去空格，非日语保留空格）、`total_dst`、`src_tail()`；`on_final(text)` 回调：每收尾一句译文触发（字幕记录用；空回调异常被吞掉不影响字幕） |
 | `gemini_live.py` | Live WebSocket 客户端线程：setup（`translationConfig.targetLanguageCode`、`inputAudioTranscription`（字幕方向 `{}` 自动识别；语音方向 `{"languageCodes":["zh-CN"]}`）、`outputAudioTranscription`）、`_sender/_receiver/_pinger`（`PING_INTERVAL = 1.0` 秒 ping 一次上报 `sig.latency`）、自动重连+指数退避、`sessionResumption` 句柄续接、`voice_mode=True` 时把 `modelTurn` 的 inlineData 音频通过 `sig.audio` 发出（当前 UI 不用）、`send_audio_end()` |
@@ -61,6 +95,8 @@ python build.py --app-only   # 只出 dist/KOEVRA
 | `sub_finalizer.py` | 外翻中整句重译层：`AudioFanout`（把采集 PCM 同时投给 live-translate 与转写两路有界队列）；`TranscribeLiveClient`（`gemini-3.5-transcribe-live`，`responseModalities:["TEXT"]`、`realtimeInputConfig.automaticActivityDetection` 停顿 500ms/首尾灵敏度 HIGH、`customVocabulary` 报点词表；只认 `inputTranscription` 的 FINAL，自动重连、单连接约 10 分钟重连）；`SentenceFinalizer`（线程 + 文本模型链 `FINALIZER_MODELS`：3.1-flash-lite(budget0) → 3.5-flash-lite(MINIMAL) → 3.1-flash-lite-preview(budget0) → 3-flash-preview(budget0)；限流 12 次/60s（超 2.5s 等待直接回退），429/4xx/5xx 冷却 60s、超时/网络错误冷却 20s，单请求 timeout 6s、单句 deadline 12s；`urllib.request` 直连/系统代理） |
 | `ptt_translator.py` | 中翻外「按住说话」流式转写 + 离线兜底混合管线：`PttStreamTranscriber`（`gemini-transcribe-live-1` 常驻 WebSocket，VAD silence 300ms/prefix 100/首尾 HIGH，`inputAudioTranscription` languageCodes zh-CN + 189 词 `valorant_terms.asr_vocab_zh()`；`_sender` 实时发音频队列、空闲每 10s 发 100ms 静音心跳、断线自动重连且不丢弃队列；`_receiver` 分发 `interimInputTranscription`/`inputTranscription` 给回调）；`AudioTee`（`AudioCapture` 的 `put_nowait` 同时写本地录音队列 rec_q 与流式队列 stream_q，`get_nowait` 只读 rec_q 供离线兜底）；`HttpPool`/`HTTP_POOL` keep-alive 连接池（warm/drop_all/自动重试）；`PttTranslator(seq, api_key, pcm, target_lang, system_prompt, on_result, proxy, terms_enabled, timeout, src_text=None)` 线程：`src_text` 非空时跳过转写直接翻译（流式路径），否则 `_transcribe` 调 `gemini-transcribe-1`（回退 `gemini-3.5-transcribe`，2.6s）+ `clean_asr_zh`；`_translate` 对冲请求（3.1-flash-lite 主模型 0.45s 后并行 3.5-flash-lite、再 0.45s preview；单请求 2.6s，总预算 4.5s），输出 `valorant_terms.normalize_for_target`；任务 deadline 7.5s；`cancel()` 取消旧任务，结果回调 `(seq, src, dst, ok, err)` |
 | `valorant_terms.py` | 无畏契约术语特化（**仅中翻外**）：静态三语表 `AGENTS`（30 名特工 en/zh/ja）、`WEAPONS`（20 把枪械）、`TACTICAL`（28 条常用技能/报点 zh/ja/en，官方名取自 valorant-api.com 多语言数据）；`prompt_block_ja/en(target)` 生成紧凑术语表提示词（`prompt_block_zh` 现在不再用于外翻中）；`normalize_ja/en` 做英文单词边界替换 + 中文/片假名残留替换；`normalize_zh` 保留但外翻中不再调用；`asr_vocab_zh()` 返回 96 个中文词给中翻外识别，`asr_vocab()` 保留但外翻中转写不再使用。开关 `cfg["valorant_terms"]` 默认 True、仅 `scenario=="game"` 且目标语言非 `zh-CN` 时生效（`_terms_enabled(target)`） |
+| `chat_ocr.py` | 聊天框识别：`CHAT_MODELS`（3.5-flash-lite thinkingLevel MINIMAL 主 → 3.1-flash-lite thinkingBudget 0 备）；`CHAT_PROMPT` 只取玩家聊天并忽略系统/广播；`_parse_messages` 解析 `{"messages":[{"src","dst"}]}` 并过滤 `_META_RE`/`_is_system_or_broadcast()`（前缀+内容双规则）；`recognize_chat(png, key, proxy)` 同步请求；`ChatOcrThread` 后台线程；`RegionSelector` 全屏拖框遮罩（无参、无热键；松开鼠标确认、Esc/右键取消）；`_chat_has_room/_chat_record` 聊天软上限 8 RPM/250 次滚动 24h；导出 `_HAS_QT`/`chat_usage` |
+| `model_quota.py` | 全局限流闸门：按模型 `acquire(model, rpm=13, rpd=480, timeout)` 原子占位（滑动 60s / 滚动 24h）、`mark_rate_limited(model, seconds)`、`cooldown_left`、`usage`、`reset`；被 `sub_finalizer.SentenceFinalizer._translate` 与 `chat_ocr.recognize_chat` 共用；429 冷却 60s、5xx 冷却 20s（子类另设） |
 | `netproxy.py` | Gemini 统一出口选择：`resolve_proxy(configured)` 优先级 = 手动 `proxy`（`direct` 强制直连）→ 环境变量 HTTPS_PROXY/ALL_PROXY/HTTP_PROXY → Windows Internet Settings（ProxyEnable+ProxyServer，支持 `http=...;https=...` 形式）→ 本机常见代理端口 7890/7897/10809/10808/1080/2080/7891/8889；每个候选都用 HTTP `CONNECT generativelanguage.googleapis.com:443` 验证（`check_proxy`，超时 0.8s），取第一个 200；结果缓存 8s，失败探测过的代理冷却 10s，连接失败调用 `invalidate()` 重探；`websockets.connect(..., proxy=proxy)` 与整句层 urllib 的 `ProxyHandler` 都显式传入，不再依赖默认路由/系统代理开关；解决开游戏加速器（虚拟网卡接管默认路由）时 Gemini 直连 SYN_SENT/握手超时导致频繁重连 |
 | `signals.py` | `AppSignals`：`source/target/status/info/error/level/latency/audio/turn_complete` |
 | `theme.py` | 调色板常量、`font_ui/font_mono`、`apply_theme(app)` 全局 QSS |
@@ -136,7 +172,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
   "finalizer_prompt": "",           // 整句重译层提示词（空 = 按场景用内置 FINALIZER_PROMPTS 精简版）
   "proxy": "",                      // Gemini 连接代理：空=自动（系统代理/环境变量/探测本机常见端口）；direct=强制直连；如 http://127.0.0.1:7890
   "chat_ocr_enabled": true,         // 聊天框识别开关
-  "chat_region": null,              // 聊天框区域 [x,y,w,h]（主屏逻辑坐标）；null=未框选
+  "chat_region": null,              // 聊天框区域 [x,y,w,h]（主屏逻辑坐标）；null=未框选（02 页按钮框选；chat_hotkey 已移除，旧键忽略）
   "valorant_terms": true,           // 无畏契约术语特化（仅中翻外：游戏场景生效；外翻中始终使用干净输入）
   "font_size": 22, "max_lines": 3, "bg_opacity": 55, "overlay_width": 760,   // 旧版平铺键，保存时自动镜像 styles.sub
   "show_source": true, "furigana": true,
@@ -145,8 +181,8 @@ python build.py --app-only   # 只出 dist/KOEVRA
 }
 ```
 
-- `load_config()` 会归一化：`sub_threshold` / `voice_threshold` 收敛到 0–80（非法值回 0）；`team_monitor_volume` 收敛到 0–100（默认 80）；旧 `api_key` 迁移成 `api_keys`；`prompts` 缺失/写死「（日语、英语或韩语）」的旧默认自动升级为「（自动识别语种，不限语言）」；`voice_prompts` 里旧版“直接说出译文 / say the translation directly”的口播提示词自动换文本版；`source_lang` 已废弃（不再使用）。**样式迁移**：旧配置没有 `styles` 时，把顶层 `font_size/max_lines/bg_opacity/overlay_width/show_source/furigana` 同时作为 `styles.sub` 和 `styles.voice` 的初始值；`styles` 缺项/越界由 `_norm_style()` 补齐收敛；`save_config()` 写盘前把 `styles.sub` 镜像回顶层旧键（兼容旧版读取）。
-- 源码版当前 `device_key` 是 `loopback:H27T6 -2 (HD Audio Driver for Display Audio) [Loopback]`、`voice_mic_key` 是 `input:麦克风 (DroidCam Audio)`（测试时耳机没连、默认设备变了被写回，属正常状态，用户可自行切回 EDIFIER）。
+- `load_config()` 会归一化：聊天配置 `chat_ocr_enabled`(bool)、`chat_region`(4 整数且 w≥40/h≥24，否则 None)，旧 `chat_hotkey` 自动忽略；`sub_threshold` / `voice_threshold` 收敛到 0–80（非法值回 0）；`team_monitor_volume` 收敛到 0–100（默认 80）；旧 `api_key` 迁移成 `api_keys`；`prompts` 缺失/写死「（日语、英语或韩语）」的旧默认自动升级为「（自动识别语种，不限语言）」；`voice_prompts` 里旧版“直接说出译文 / say the translation directly”的口播提示词自动换文本版；`source_lang` 已废弃（不再使用）。**样式迁移**：旧配置没有 `styles` 时，把顶层 `font_size/max_lines/bg_opacity/overlay_width/show_source/furigana` 同时作为 `styles.sub` 和 `styles.voice` 的初始值；`styles` 缺项/越界由 `_norm_style()` 补齐收敛；`save_config()` 写盘前把 `styles.sub` 镜像回顶层旧键（兼容旧版读取）。
+- 设备/样式以实际 `config.json` 为准：最新安装版快照见第 0 节（2026-12-26 23:05：`device_key=loopback:扬声器 (Steam Streaming Speakers) [Loopback]`，聊天区域 `[5,1070,575,356]`）。源码版配置是独立文件（项目目录 `config.json`），测试前务必先备份。
 - API Key 明文存 `config.json`；不要外发该文件。
 - **字幕记录文件**：`<数据目录>\history.jsonl`（源码版=项目目录，安装版=`%LOCALAPPDATA%\KOEVRA`），每行一条 `{"ts": 1798..., "dir": "sub"|"voice", "dst": "译文", "src": "原文"}`；启动时 `_history_load()` 读入并按 `history_days` 清理过期记录；`load_config()` 把 `history_days` 收敛到 1–90（非法值回 7）。清空记录只清这个文件，不动 `config.json`。
 
@@ -205,11 +241,13 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - 语音输入方向目前**只显示文字**，不合成语音、不写虚拟麦克风（播放/语音输出相关 `voice_out.py` 未保留；`hotkey.py` 已按新的按住说话+剪贴板方案重建）。
 - 语音输入默认**按住说话**（`voice_input_mode=ptt`），但为了按下即说，麦克风采集线程和 Gemini 连接保持常驻，不按键时不发送音频——仍会占用所选麦克风；需要完全空闲可点停止或切回常开（常开模式下持续上行）。松开后要等译文收尾（通常 0.5–1.5s）才写剪贴板；没有内容不改剪贴板。触发键走 Raw Input 后台监听 + `GetAsyncKeyState` 轮询兜底；若游戏/反作弊以管理员权限运行导致普通权限读不到按键，点 03 页「管理员重启」（`hotkey.relaunch_as_admin()`，弹 UAC）以管理员身份重启。
 - 字幕「显示行数」只限制译文行数（自动换行计入）：超出从最旧的行丢；原文小字由「在译文下方显示」开关单独控制、最多 1 行、不计入行数，所以 `max_lines=1` + 开原文 = 1 行译文 + 1 行原文。
+- 聊天框识别限制：只支持主屏框选、游戏需无边框/窗口化全屏；无热键（用 02 页「框选区域」按钮）；聊天区最多 `min(3, max_lines)` 视觉行、没有玩家消息自动收起；不写入 `history.jsonl`、不复制剪贴板；系统/广播在 OCR 结果层过滤（出现时仍可能耗一次请求）。
+- 聊天 OCR 已知问题（2026-12-26 夜间日志）：3.5-flash-lite 偶发返回顶层 JSON 数组（`invalid json: [`）或 HTTP 500/503，当前 `_parse_messages` 只认 `{"messages":[...]}` 会回退 3.1（有时同样 invalid）；下一步兼容顶层数组/字段别名并在 invalid 时同模型重试一次。聊天请求与整句重译共用 `model_quota`（13 RPM/480 次每 24h），聊天另有 8 RPM/250 次软上限；重度整句重译+长时间游戏可能触顶，届时可加付费/换项目。
 - 游戏内置语音如果和音效在同一进程内混音（无畏契约当前版本、CS2、Apex、PUBG 等），系统层面拆不开队麦；只能靠游戏内「语音聊天 → 输出设备」单独选虚拟设备（Steam Streaming Speakers / VB-CABLE / VoiceMeeter）分流（无畏契约、守望先锋 2、堡垒之夜、英雄联盟支持），或让队友改用 Discord / KOOK / Steam 语音。
 - 队麦模式回放走系统默认输出（约 40ms 缓冲 + 输出设备延迟，通常几十到一百多毫秒）；默认输出不能是那个队麦虚拟设备（否则会成环，TeamMonitor 报错不打开）；没装 Steam / VB-CABLE / VoiceMeeter 时列表里不会有 `[队麦]` 项。
 - 术语替换（`glossary`）只作用于字幕方向（`_refresh_overlay` 里对 `buf` 生效），语音方向未套用。
 - 中翻外假名注音只作用于**译成日语**时的译文汉字（`voice_target == "ja-JP"`）；译成英语/韩语不标；中文原话小字（`vsrc`）是中文，不注音。设置页「汉字上方标假名」两个方向都可开，各存各的 `furigana`。
-- 02 页「输出位置」的文案仍是只读说明（旁边的「调整字幕样式」按钮可跳到设置）；02/03 页结构：启停卡 → 配置卡（可直接改）→ 音频电平 | 本次会话（03 页的「最近输出」已砍掉，记录统一在 04 页看）。
+- 02/03 页结构：启停卡 → 配置卡（可直接改）；02 页配置卡后还有独立「聊天框识别」卡，且 02 页整页可上下滚动（`_page_to_zh` 页头固定 + `SmoothScrollArea`）；底部都是「音频电平 | 本次会话」（03 页的「最近输出」已砍掉，记录统一在 04 页看）。
 - 整句层限额与成本：免费档下 `gemini-3.1-flash-lite` / `gemini-3.5-flash-lite` 约 15 RPM / 500 RPD（官方不再固定公开，以 AI Studio 限速页为准），整句层限流 12 次/分钟会主动跳过超出的句子；3.5-flash-lite 需 `thinkingLevel: MINIMAL`（`thinkingBudget:0` 会 400），3.1-flash-lite 用 `thinkingBudget:0`；3.8-flash/3.5-flash 实测超时/503 不放进模型链；转写 `gemini-3.5-transcribe-live` 单连接约 10 分钟，断开会自动重连，重连瞬间可能漏极短音频。
 - 代理说明：WSS Live 与整句层 HTTP 都走 `netproxy.resolve_proxy()` 选出的出口；启动/每次重连会做一次代理探测（手动/环境/系统代理都不可用时最多约 1 秒后命中本机 7890，之后缓存 8s）；环境变量里若残留不可用代理（如 WorkBuddy 自身的 2575）会在验证失败后被跳过。代理全部不可用才直连；直连被加速器接管时会表现为握手超时后按退避重试。手动指定 `http://127.0.0.1:7890` 时始终只走该代理。
 - 中翻外 PTT：松开后等待模型把译文分片吐完（安静约 1.6s; 通常松开后 1.8–3s 写剪贴板），不再用 `audioStreamEnd`；PTT 待机靠 10s 静音心跳保活。模型对极短中文口语句子的翻译本身仍可能偏意译（如「疾风站一下」→「疾風、ちょっと」），这是 `gemini-4-live-translate` 的模型能力问题，不是按键识别；日志里原文转写是正确的。
@@ -217,7 +255,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - **状态提示约定**：普通操作提示（04 页操作、样式方向切换、刷新设备、设置页保存、弹窗空列表等）统一走 `_notify_idle(text)`——只在字幕方向没在跑时才写 02 页状态行，运行中只记日志；直接 `_set_status("idle", ...)` 会把「已连接 · 正在翻译」与侧栏 `LIVE` 覆盖成 idle。
 - 字幕记录只记**已收尾**的句子（半句/被停止清掉的不记）；页面最多渲染当前方向最近 300 条（全部仍保存在 `history.jsonl`）；超过保留天数的记录在加载/刷新/点「确定」改天数时自动清理，按方向清空后不可恢复（清空不影响另一方向）。导出的是当前方向在保留期内的全部记录（不受 300 条显示上限限制），按时间从旧到新。
 - 两路字幕已是两个独立悬浮窗（位置/宽度/透明度/字号各自独立）；「移动字幕」只解锁当前样式方向（外翻中 / 中翻外）的窗口，切方向会自动锁回；`_end_preview` / `_clear` 同时清两个窗口的预览。
-- 设置页序号已是 04；`_page_settings` 里若还有写死“02”的文案注意排查。
+- 页面序号：01 实时翻译 / 02 外语→中文 / 03 中文→外语 / 04 字幕记录 / 05 设置；`_page_settings` 里若还有写死“02”的文案注意排查。
 - `requirements.txt` 里 `google-genai` 实际未使用（可删）；`requirements` 里也无 pyinstaller（仅打包需要）。
 - 语音输入方向 `gemini_live.py` 仍保留 `voice_mode` 的音频解析（`sig.audio`/`turn_complete`/`send_audio_end`），当前 UI 未接，留着以后做语音输出可用。
 - 静默安装/覆盖安装流程未自动化验证（沙箱限制）。
@@ -234,6 +272,7 @@ python build.py --app-only   # 只出 dist/KOEVRA
 - 后台 `build.py` 会被会话压缩打断产生坏安装包（见第 3 节）。
 - 用户运行中的实例会占用 `valo.log`，删不掉时跳过即可。
 - 源码版与安装版数据目录不同：`%LOCALAPPDATA%\KOEVRA\config.json`（安装版）vs 项目目录 `config.json`（源码版）。
+- 聊天框识别离屏测试要点（offscreen 无真实屏幕，抓图/PNG 需真实平台）：`RegionSelector()` 无参，用假鼠标事件 `mousePressEvent/mouseMoveEvent/mouseReleaseEvent`（`QPointF` + `LeftButton`）验证拖框坐标（QRect 右上/右下含端点，宽高为 +1）与 Esc/右键取消；`_chat_reset_track()` 后设 `_chat_seq=N,_chat_busy=True` 调 `_on_chat_ocr_done(N, msgs, err)` 可测聊天区镜像/清空；`_chat_poll` 用桩 `_chat_signature`/`_fire_chat_ocr` 可测防抖（0.45s）与最小间隔（4s）；测试真实抓图用默认 Windows 平台（不设 `QT_QPA_PLATFORM=offscreen`），`QScreen.grabWindow(0)` 在 2560×1440 DPR=1.0 实测可用。
 
 ## 11. 关键命令
 
