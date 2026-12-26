@@ -64,8 +64,7 @@ class SubtitleOverlay(QWidget):
     GAP_BLOCK = 10
     GAP_SRCLINE = 12
     GAP_RUBY = 2
-    MARGIN_X = 16               # 自适应宽度最长铺满屏幕时左右留的边距
-    MIN_W = 140                 # 自适应宽度下限
+    SENT_GAP = "  "            # 同一段里句子之间的空隙（两个空格，稍微隔开）
     BOTTOM_MARGIN = {"sub": 130, "voice": 130 + 170}   # 首次出现的默认离屏底距离
 
     def __init__(self, cfg, kind="sub"):
@@ -84,7 +83,6 @@ class SubtitleOverlay(QWidget):
         self._preview = None   # dict(lines=[...], dst=..., src=...) 或 None
         self._placeholder = ""   # 启动后的待命提示（如「待命」），有实录内容时不显示
         self._placeholder_t = 0.0
-        self._anchor_cx = None   # 自适应宽度时的水平中心（拖动后更新，避免宽度变化时左右乱跳）
 
         self._ph_anim = QPropertyAnimation(self, b"placeholder_t", self)
         self._ph_anim.setDuration(1500)
@@ -188,20 +186,11 @@ class SubtitleOverlay(QWidget):
     def _place_initial(self):
         scr = QGuiApplication.primaryScreen().availableGeometry()
         kx, ky = self._pos_keys()
-        cx_key = "voice_overlay_cx" if self.kind == "voice" else "overlay_cx"
         x = self.cfg.get(kx)
         y = self.cfg.get(ky)
-        cx = self.cfg.get(cx_key)
-        if y is None:
+        if x is None or y is None:
+            x = scr.x() + (scr.width() - self._width) // 2
             y = scr.y() + scr.height() - self._height - self.BOTTOM_MARGIN[self.kind]
-        if self._auto_width() and cx is not None:
-            # 自适应宽度：记住的是拖动时的水平中心，重启后按中心还原（盒子宽度会随内容变）
-            x = int(cx) - self._width // 2
-            self._anchor_cx = int(cx)
-        else:
-            if x is None:
-                x = scr.x() + (scr.width() - self._width) // 2
-            self._anchor_cx = int(x) + self._width // 2
         self.move(int(x), int(y))
 
     # ---------- 内容 ----------
@@ -249,10 +238,6 @@ class SubtitleOverlay(QWidget):
     def _style_width(self):
         return int(self._style().get("overlay_width", 760))
 
-    def _auto_width(self):
-        """自适应宽度：悬浮窗宽度贴合文字（短句收紧），最长铺满屏幕（左右留 MARGIN_X）。"""
-        return bool(self._style().get("auto_width", True))
-
     def _style_opacity(self):
         return max(0, min(100, int(self._style().get("bg_opacity", 55))))
 
@@ -298,44 +283,26 @@ class SubtitleOverlay(QWidget):
             blocks.append((src_kind, src, True))
         return blocks
 
-    def _ruby_width(self, text, f_base, f_ruby):
-        fm_b = QFontMetrics(f_base)
-        fm_r = QFontMetrics(f_ruby)
-        total = 0.0
-        for base, ruby in ruby_segments(text or ""):
-            bw = float(fm_b.horizontalAdvance(base))
-            rw = float(fm_r.horizontalAdvance(ruby)) if ruby else 0.0
-            total += max(bw, rw)
-        return total
+    _END_PUNCT = set("。！？!?…～~.」』）)】\"'")
+    _SOFT_PUNCT = set("、，,;；:：")
 
-    def _natural_width(self):
-        """当前内容按单行排版时的自然宽度（含左右内边距），用于自适应宽度。"""
-        style = self._style()
-        f_dst, f_src, f_ruby, f_ruby_dst = self._fonts()
-        fm_dst = QFontMetrics(f_dst)
-        fm_src = QFontMetrics(f_src)
-        blocks = self._blocks()
-        max_w = 0.0
-        for kind, text, _live in blocks:
-            if not text:
+    @classmethod
+    def _flow_text(cls, parts):
+        """把多句字幕接成一段连续文字（在预定的框宽里自动换行铺满整行）：
+        句子之间用两个空格稍微隔开；前句没有句末标点时补「。」（句末逗号改「。」）。"""
+        text = ""
+        for p in parts:
+            p = str(p or "").strip()
+            if not p:
                 continue
-            if kind == "vdst_ruby":
-                w = self._ruby_width(text, f_dst, f_ruby_dst)
-            elif kind in ("dst", "vdst"):
-                w = max((fm_dst.horizontalAdvance(ln) for ln in str(text).split("\n")), default=0)
-            elif kind == "src" and bool(style.get("furigana", True)):
-                w = self._ruby_width(text, f_src, f_ruby)
-            else:
-                w = max((fm_src.horizontalAdvance(ln) for ln in str(text).split("\n")), default=0)
-            max_w = max(max_w, float(w))
-        if not blocks:
-            if not self.locked:
-                max_w = float(fm_dst.horizontalAdvance("按住这里拖动字幕框"))
-            elif self._placeholder:
-                max_w = float(fm_src.horizontalAdvance(self._placeholder))
-        if max_w <= 0:
-            return float(self.MIN_W)
-        return float(self.PAD_X * 2) + max_w + 2.0   # +2 防浮点/字距误差导致最后一个字被挤到下一行
+            if text:
+                if text[-1] in cls._SOFT_PUNCT:
+                    text = text[:-1] + "。"
+                elif text[-1] not in cls._END_PUNCT:
+                    text += "。"
+                text += cls.SENT_GAP
+            text += p
+        return text
 
     def _ruby_lines(self, text, inner_w, f_base, f_ruby):
         """把日语原文按假名注音片段排成多行，返回 (lines, 总高度)。"""
@@ -383,20 +350,22 @@ class SubtitleOverlay(QWidget):
         src_blocks = [(k, t, live) for k, t, live in blocks
                       if k in ("src", "src_plain", "vsrc")]
 
-        # 1) 译文拆成视觉行；超过上限时丢掉最旧的行，保留最新 / 正在增长的部分
+        # 1) 译文拼成一段连续文字，在预定框宽里自动换行铺满整行；
+        #    句子之间用空格/句号隔开；超过上限时丢掉最旧的行，保留最新 / 正在增长的部分
         dst_rows = []
         if dst_blocks:
             dst_kind = dst_blocks[0][0]
+            joined = self._flow_text([t for _k, t, _live in dst_blocks])
+            tail_live = bool(dst_blocks[-1][2])
             if dst_kind == "vdst_ruby":
-                for _k, t, live in dst_blocks:
-                    rlines, _h = self._ruby_lines(t, inner_w, f_dst, f_ruby_dst)
-                    for ln in rlines:
-                        dst_rows.append({"kind": "vdst_ruby", "line": ln, "live": live})
+                rlines, _h = self._ruby_lines(joined, inner_w, f_dst, f_ruby_dst)
+                for ln in rlines:
+                    if ln:
+                        dst_rows.append({"kind": "vdst_ruby", "line": ln, "live": tail_live})
             else:
-                for k, t, live in dst_blocks:
-                    for ln in _wrap_plain(t, f_dst, inner_w):
-                        if ln:
-                            dst_rows.append({"kind": k, "text": ln, "live": live})
+                for ln in _wrap_plain(joined, f_dst, inner_w):
+                    if ln:
+                        dst_rows.append({"kind": dst_kind, "text": ln, "live": tail_live})
 
         # 2) 原文小字由「显示原文」开关单独控制，最多 1 行，不占译文行数额度
         src_kind, src_text, src_live = (src_blocks[-1] if src_blocks else (None, "", False))
@@ -463,39 +432,14 @@ class SubtitleOverlay(QWidget):
     def _recalc(self, keep_bottom=True):
         geo = self.geometry()
         bottom = geo.y() + geo.height()
-        auto = self._auto_width()
-        if auto:
-            scr = QGuiApplication.primaryScreen().availableGeometry()
-            try:
-                s = QGuiApplication.screenAt(geo.center())
-                if s is not None:
-                    scr = s.availableGeometry()
-            except Exception:
-                pass
-            max_w = max(320, int(scr.width()) - 2 * self.MARGIN_X)
-            width = int(max(self.MIN_W, min(max_w, round(self._natural_width()))))
-        else:
-            width = self._style_width()
+        width = self._style_width()
         self._width = width
         self._bg_opacity = self._style_opacity()
         items, h = self._layout(width)
         self._items = items
         self._height = h
-        old_w = geo.width()
-        if auto:
-            x = int(round((self._anchor_cx if self._anchor_cx is not None
-                           else scr.x() + scr.width() / 2) - width / 2))
-            x = max(int(scr.x()) + self.MARGIN_X,
-                    min(x, int(scr.x()) + int(scr.width()) - self.MARGIN_X - width))
-            self._anchor_cx = x + width // 2
-            new_y = (bottom - h) if keep_bottom else geo.y()
-            # 自适应模式下宽度/高度/位置都可能随内容变化
-            if geo.width() != width or geo.height() != h or geo.x() != x or geo.y() != new_y:
-                self.setFixedSize(width, h)
-                self.move(x, new_y)
-            return
         # 宽高没变就不要重设固定尺寸/移动窗口：透明置顶窗口每次几何变更都会让 DWM 重新合成
-        if old_w != width or geo.height() != h:
+        if geo.width() != width or geo.height() != h:
             self.setFixedSize(width, h)
             if keep_bottom:
                 self.move(geo.x(), bottom - h)
@@ -606,5 +550,4 @@ class SubtitleOverlay(QWidget):
     def mouseReleaseEvent(self, e):  # noqa: N802
         if self._drag_offset is not None:
             self._drag_offset = None
-            self._anchor_cx = self.x() + self.width() // 2
             self.geometry_changed.emit(self.x(), self.y(), self._width)
