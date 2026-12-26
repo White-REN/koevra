@@ -802,12 +802,25 @@ class MainWindow(QMainWindow):
     # ================= 页面 02：外语 → 中文 =================
     def _page_to_zh(self):
         page = QWidget()
-        v = QVBoxLayout(page)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(16)
-        v.addWidget(self._page_header(
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(12)
+        outer.addWidget(self._page_header(
             "WORKBENCH / 02", "外语 → 中文",
-            "采集电脑里播放的语音，实时翻成中文字幕显示在悬浮窗下方；可单独启停。"))
+            "采集电脑里播放的声音实时翻成中文字幕显示在悬浮窗上方；聊天框文字识别与框选也在这里设置，显示在下方聊天区，上下分区互不混淆。"))
+
+        scroll = SmoothScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        scroll.viewport().setStyleSheet("background: transparent;")
+        body = QWidget()
+        body.setObjectName("scrollBody02")
+        body.setStyleSheet("QWidget#scrollBody02 { background: transparent; }")
+        v = QVBoxLayout(body)
+        v.setContentsMargins(0, 0, 8, 12)
+        v.setSpacing(16)
 
         hero = Card()
         hv = QVBoxLayout(hero)
@@ -913,9 +926,11 @@ class MainWindow(QMainWindow):
         self.sub_info_out.setStyleSheet(f"color: {TEXT};")
         self.btn_sub_style = Btn("调整字幕样式", "standard", height=30, padx=12)
         self.btn_sub_style.setToolTip("跳到「设置 → 字幕样式」，调整外翻中字幕的字号、行数、宽度等")
-        cv.addWidget(self._row("输出位置", "独立悬浮窗，位置可单独拖动；样式、假名注音在「设置」里调整",
+        cv.addWidget(self._row("输出位置", "独立悬浮窗，位置可单独拖动；上方语音字幕、下方聊天框识别结果分区显示；样式、假名注音在「设置」里调整",
                                [self.sub_info_out, self.btn_sub_style]))
         v.addWidget(cfgcard)
+        # ---- 聊天框识别（独立区域，放在 02 页）----
+        v.addWidget(self._chat_card())
 
         grid = QHBoxLayout()
         grid.setSpacing(16)
@@ -928,6 +943,8 @@ class MainWindow(QMainWindow):
 
         v.addLayout(grid)
         v.addStretch(1)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
         return page
 
     # ================= 页面 03：中文 → 外语 =================
@@ -1615,8 +1632,10 @@ class MainWindow(QMainWindow):
         self.chk_chat_ocr = Check("启用聊天框识别")
         cv.addWidget(self._row(
             "聊天框识别",
-            "字幕翻译运行时自动识别游戏文字聊天框并翻成简体中文，以「[聊天]」前缀接进字幕悬浮窗；只在框选区域内容稳定变化后才发一次请求"
-            "（用 gemini-3.5-flash-lite，失败回退 3.1-flash-lite；与整句重译共用每模型 13 次/分钟、480 次/24 小时的本地限流）",
+            "字幕翻译运行时自动识别游戏文字聊天框，玩家消息翻成简体中文后显示在悬浮窗下方聊天区（[聊天] 前缀）；"
+            "系统消息与自动广播（システム/系统、ブロードキャスト/广播/播报等）会直接过滤。"
+            "只在框选区域内容稳定变化后才发一次请求（用 gemini-3.5-flash-lite，失败回退 3.1-flash-lite；"
+            "与整句重译共用每模型 13 次/分钟、480 次/24 小时的本地限流）",
             [self.chk_chat_ocr]))
         cv.addWidget(self._divider())
         self.btn_chat_key = Btn("F9", "standard", height=30, padx=12)
@@ -1721,7 +1740,6 @@ class MainWindow(QMainWindow):
         bv.addWidget(self._section("网络代理", "NETWORK PROXY", self._proxy_card()))
         self._sec_style = self._section("字幕样式", "SUBTITLE STYLE", self._style_card())
         bv.addWidget(self._sec_style)
-        bv.addWidget(self._section("聊天框识别", "CHAT OCR", self._chat_card()))
         bv.addWidget(self._section("术语替换", "GLOSSARY", self._glossary_card()))
         bv.addWidget(self._section("翻译提示词", "SYSTEM INSTRUCTION", self._prompt_card()))
 

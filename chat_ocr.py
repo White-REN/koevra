@@ -64,19 +64,45 @@ CHAT_MODELS = [
 
 CHAT_PROMPT = (
     "图中是一块游戏内聊天框截图。请完成：\n"
-    "1. 逐条读出聊天消息原文（忽略输入框、光标、滚动条和装饰线）；"
-    "保留频道前缀（[队伍]/[全体]/[Team]/[All]）和玩家名。\n"
-    "2. 把每条消息翻译成自然、口语化的简体中文；游戏报点用国服常用说法"
+    "1. 只提取玩家之间的聊天消息（[队伍]/[全体]/[Team]/[All]/[チーム]/[全体] 或带玩家名的聊天行），"
+    "忽略输入框、光标、滚动条和装饰线；保留频道前缀和玩家名。\n"
+    "2. 直接忽略系统消息与广播，不要输出："
+    "(システム)/(系统)/(ブロードキャスト)/(广播)/(播报)/(System)/(Broadcast) 开头的行，"
+    "以及“が敵を発見 / 発見 / 发现了敌人 / 发现敌人 / 投降 / 投票 / 连接 / 退出 / 回合开始”等自动报点、系统提示。\n"
+    "3. 把每条玩家消息翻译成自然、口语化的简体中文；游戏报点用国服常用说法"
     "（A点/B点/C点/A大道/B主道/中路/天堂/爆能器/下包/拆包/转点/闪光/掩护等），"
     "数字、人数、位置必须准确，人名/特工名/枪名用国服常用译名。\n"
-    "3. 只输出 JSON（不要解释、不要 markdown 代码块）："
+    "4. 只输出 JSON（不要解释、不要 markdown 代码块）："
     '{"messages":[{"src":"原文（含前缀）","dst":"简体中文译文（含前缀）"}]}。'
-    "听不清或不是聊天消息的内容不要输出；没有消息时 messages 为空数组。"
+    "听不清或不是玩家聊天消息的内容不要输出；没有玩家消息时 messages 为空数组。"
 )
 
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 # 助手口吻的误回复（把聊天原文当对话回应）要丢弃
 _META_RE = re.compile(r"(请发送|请提供|请给出|请告诉我).{0,16}(聊天|原文|内容)|无法识别|没有(可)?识别的")
+# 系统消息 / 自动广播：前缀或典型内容命中就过滤
+_SYS_PREFIX_RE = re.compile(
+    r"^\s*[\(\[（【]?\s*(?:システム|系统|系統|ブロードキャスト|广播|播報|播报|System|Broadcast|SYSTEM|BROADCAST)\s*[\)\]）】]?\s*[:：]?")
+_SYS_TEXT_RE = re.compile(
+    r"あなたのチームが降参|投票開始|投票の申請|降参できるのは|"
+    r"が(?:複数の|一名|二人|三人)?\s*敵を.*発見|"
+    r"が敵を.*発見|"
+    r"[\(（][^()（）]{1,16}[\)）]\s*が\s*[^。]{0,30}発見|"
+    r"重新连接|投票开始|发起投降|投降投票|"
+    r"已?发现了?\s*(?:一名|多名|多个|\d+\s*名)?敌人")
+_SYS_DST_RE = re.compile(r"^\s*[\(\[（【]?\s*(?:系统|系統|广播|播报|轉播|转播)\s*[\)\]）】]?\s*[:：]?")
+
+
+def _is_system_or_broadcast(src, dst):
+    """系统消息、自动报点广播一律过滤（即使模型把前缀错翻成 [队伍]）。"""
+    for t in (src or "", dst or ""):
+        if not t:
+            continue
+        if _SYS_PREFIX_RE.search(t) or _SYS_DST_RE.search(t):
+            return True
+        if _SYS_TEXT_RE.search(t):
+            return True
+    return False
 
 
 def _http_post(model, body, api_key, proxy_cfg, timeout=10.0):
@@ -121,6 +147,8 @@ def _parse_messages(raw_text):
         if not src or not dst:
             continue
         if _META_RE.search(dst):
+            continue
+        if _is_system_or_broadcast(src, dst):
             continue
         # 去掉候选输出偶发的包裹引号
         for a, b in (('"', '"'), ("“", "”"), ("「", "」"), ("『", "』")):
