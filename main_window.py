@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """主控制窗口：Onkoku 风格的侧边栏 + 工作台布局，配色沿用原方案。"""
+import collections
 import csv
 import html
 import json
@@ -9,8 +10,8 @@ import queue
 import time
 from datetime import datetime, timedelta
 
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QGuiApplication, QImage
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QSlider,
@@ -18,6 +19,8 @@ from PySide6.QtWidgets import (
 )
 
 from audio_capture import AudioCapture, TeamMonitor, is_team_voice_key, list_devices, list_inputs, reset_shared_pyaudio
+import chat_ocr
+from chat_ocr import ChatOcrThread, RegionSelector
 from config import (
     APP_DIR, DEFAULT_PROMPTS, FINALIZER_PROMPTS, SCENES, STYLE_DEFAULTS, STYLE_TARGETS,
     VOICE_LANGS, save_config,
@@ -77,12 +80,14 @@ class MainWindow(QMainWindow):
     ptt_done = Signal(int, str, str, bool, str)   # 按住说话：seq、中文原文、译文、是否成功、错误
     ptt_stream_final = Signal(str)                # 按住说话：流式转写 FINAL 原文片段
     ptt_stream_interim = Signal(str)              # 按住说话：流式转写临时结果（只更新活跃时间）
+    chat_ocr_done = Signal(int, object, str)      # 聊天框识别：seq、messages 或 None、错误
 
     def __init__(self, cfg, overlay, signals, icon):
         super().__init__()
         self.ptt_done.connect(self._on_ptt_result)
         self.ptt_stream_final.connect(self._on_ptt_stream_final)
         self.ptt_stream_interim.connect(self._on_ptt_stream_interim)
+        self.chat_ocr_done.connect(self._on_chat_ocr_done)
         self.cfg = cfg
         self.overlay = overlay                      # 外翻中悬浮窗（中文字幕）
         self.overlay_v = SubtitleOverlay(cfg, "voice")   # 中翻外悬浮窗（外语译文），独立窗口
@@ -103,6 +108,18 @@ class MainWindow(QMainWindow):
         self._sub_live_cur = ""     # 还没被 ASR FINAL 收编的实时译文（显示为临时行）
         self._sub_final_seq = 0
         self._sub_done_count = 0    # 本次会话已出最终稿（含失败回退）的句数
+        # 聊天框识别：区域变化检测 + 视觉 OCR/翻译，结果显示在字幕流里（前缀 [聊天]）
+        self._chat_selector = None
+        self._chat_key_down = False
+        self._capturing_chat_key = False
+        self._chat_busy = False
+        self._chat_seq = 0
+        self._chat_baseline = None
+        self._chat_dirty_sig = None
+        self._chat_dirty_since = 0.0
+        self._chat_last_call = 0.0
+        self._chat_seen = collections.deque(maxlen=100)
+        self._chat_lines = []
         self.client = None
         self.running = False          # 字幕方向（外语 → 中文）是否在跑
         self.voice_running = False    # 语音输入方向（中文 → 外语）是否在跑
@@ -212,6 +229,15 @@ class MainWindow(QMainWindow):
         self._popup_timer.setInterval(100)
         self._popup_timer.timeout.connect(self._sync_popup_state)
         self._popup_timer.start()
+
+        # 聊天框识别：常驻热键轮询（按住热键 → 出现遮罩开始框选）+ 运行期区域变化轮询
+        self._chat_key_timer = QTimer(self)
+        self._chat_key_timer.setInterval(45)
+        self._chat_key_timer.timeout.connect(self._poll_chat_hotkey)
+        self._chat_key_timer.start()
+        self._chat_poll_timer = QTimer(self)
+        self._chat_poll_timer.setInterval(400)
+        self._chat_poll_timer.timeout.connect(self._chat_poll)
 
         # 全局触发键：Raw Input 后台监听（游戏在前台也能收到按下/松开），GetAsyncKeyState 轮询兜底
         self._raw_input_ok = hotkey.start_listener()
@@ -1580,6 +1606,34 @@ class MainWindow(QMainWindow):
         cv.addWidget(self.proxy_edit)
         return card
 
+    def _chat_card(self):
+        card = Card()
+        cv = QVBoxLayout(card)
+        cv.setContentsMargins(20, 8, 20, 8)
+        cv.setSpacing(0)
+
+        self.chk_chat_ocr = Check("启用聊天框识别")
+        cv.addWidget(self._row(
+            "聊天框识别",
+            "字幕翻译运行时自动识别游戏文字聊天框并翻成简体中文，以「[聊天]」前缀接进字幕悬浮窗；只在框选区域内容稳定变化后才发一次请求"
+            "（用 gemini-3.5-flash-lite，失败回退 3.1-flash-lite；与整句重译共用每模型 13 次/分钟、480 次/24 小时的本地限流）",
+            [self.chk_chat_ocr]))
+        cv.addWidget(self._divider())
+        self.btn_chat_key = Btn("F9", "standard", height=30, padx=12)
+        self.btn_chat_key.setToolTip("聊天框框选热键（点击后按下新按键完成设置）")
+        self.btn_chat_region = Btn("框选区域", "standard", height=30, padx=12)
+        self.btn_chat_region.setToolTip("点击后在主屏拖动鼠标框选聊天消息区域；也可以随时按住框选热键直接框选")
+        self.chat_region_label = QLabel("未框选")
+        self.chat_region_label.setFont(font_mono(8))
+        self.chat_region_label.setStyleSheet(f"color: {TEXT_3};")
+        self.chat_region_label.setMinimumWidth(150)
+        cv.addWidget(self._row(
+            "框选聊天区域",
+            "按住右侧热键出现全屏遮罩 → 拖动鼠标框出聊天消息区域 → 松开热键保存（Esc / 右键取消）；只想框选时，可随时长按热键重框。"
+            "只在主屏生效，游戏请用无边框/窗口化全屏，否则遮罩可能被游戏盖住",
+            [self.btn_chat_key, self.btn_chat_region, self.chat_region_label]))
+        return card
+
     def _help_block(self, title, body):
         w = QWidget()
         v = QVBoxLayout(w)
@@ -1667,6 +1721,7 @@ class MainWindow(QMainWindow):
         bv.addWidget(self._section("网络代理", "NETWORK PROXY", self._proxy_card()))
         self._sec_style = self._section("字幕样式", "SUBTITLE STYLE", self._style_card())
         bv.addWidget(self._sec_style)
+        bv.addWidget(self._section("聊天框识别", "CHAT OCR", self._chat_card()))
         bv.addWidget(self._section("术语替换", "GLOSSARY", self._glossary_card()))
         bv.addWidget(self._section("翻译提示词", "SYSTEM INSTRUCTION", self._prompt_card()))
 
@@ -1700,6 +1755,7 @@ class MainWindow(QMainWindow):
         self.chk_terms.blockSignals(False)
         self._sync_style_seg()
         self._load_style_controls()
+        self._sync_chat_ui()
         for seg in self._scene_segs:
             seg.setCurrentIndex(self._scene_index())
         self._sync_voice_lang()
@@ -1845,6 +1901,30 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event):  # noqa: N802
         et = event.type()
+        if self._capturing_chat_key:
+            if et == QEvent.Type.KeyPress:
+                if event.isAutoRepeat():
+                    return True
+                if event.key() == Qt.Key.Key_Escape:
+                    self._cancel_chat_key_capture()
+                else:
+                    vk = int(event.nativeVirtualKey() or 0)
+                    if vk:
+                        self._finish_chat_key_capture(vk)
+                    else:
+                        self._cancel_chat_key_capture()
+                return True
+            if et == QEvent.Type.KeyRelease:
+                return True
+            if et == QEvent.Type.MouseButtonPress:
+                btn = event.button()
+                if btn == Qt.MouseButton.BackButton:
+                    self._finish_chat_key_capture(hotkey.MOUSE_BACK_VK)
+                elif btn == Qt.MouseButton.ForwardButton:
+                    self._finish_chat_key_capture(hotkey.MOUSE_FWD_VK)
+                elif btn == Qt.MouseButton.LeftButton:
+                    self._cancel_chat_key_capture()
+                return True
         if self._capturing_ptt:
             if et == QEvent.Type.KeyPress:
                 if event.isAutoRepeat():
@@ -2106,6 +2186,9 @@ class MainWindow(QMainWindow):
         self.chk_src.toggled.connect(self._on_show_src)
         self.chk_furigana.toggled.connect(self._on_furigana)
         self.chk_terms.toggled.connect(self._on_terms_changed)
+        self.chk_chat_ocr.toggled.connect(self._on_chat_enabled)
+        self.btn_chat_key.clicked.connect(self._start_chat_key_capture)
+        self.btn_chat_region.clicked.connect(lambda: self._start_chat_region_select(manual=True))
         self.scene_seg.changed.connect(self._on_scene_changed)
         self.team_monitor_slider.valueChanged.connect(self._on_team_monitor_volume)
         self.scene_seg2.changed.connect(self._on_scene_changed)
@@ -2352,6 +2435,321 @@ class MainWindow(QMainWindow):
 
     def _overlay_for(self, kind):
         return self.overlay_v if kind == "voice" else self.overlay
+
+    # ================= 聊天框识别（热键框选 + 区域变化检测 + 视觉 OCR/翻译） =================
+    def _chat_vk(self):
+        try:
+            v = int(self.cfg.get("chat_hotkey", 0x78))
+        except (TypeError, ValueError):
+            v = 0x78
+        return v if 1 <= v <= 254 else 0x78
+
+    def _chat_key_name(self):
+        return hotkey.vk_name(self._chat_vk())
+
+    def _chat_region(self):
+        reg = self.cfg.get("chat_region")
+        if isinstance(reg, (list, tuple)) and len(reg) == 4:
+            try:
+                x, y, w, h = [int(v) for v in reg]
+                if w >= 40 and h >= 24:
+                    return [x, y, w, h]
+            except (TypeError, ValueError):
+                pass
+        return None
+
+    def _chat_enabled(self):
+        return bool(self.cfg.get("chat_ocr_enabled", True))
+
+    def _sync_chat_ui(self):
+        if not hasattr(self, "chk_chat_ocr"):
+            return
+        self.chk_chat_ocr.blockSignals(True)
+        self.chk_chat_ocr.setChecked(self._chat_enabled())
+        self.chk_chat_ocr.blockSignals(False)
+        self.btn_chat_key.setText(self._chat_key_name())
+        reg = self._chat_region()
+        if reg:
+            self.chat_region_label.setText(f"{reg[2]}×{reg[3]} @ {reg[0]},{reg[1]}")
+            self.chat_region_label.setStyleSheet(f"color: {ACCENT};")
+        else:
+            self.chat_region_label.setText("未框选")
+            self.chat_region_label.setStyleSheet(f"color: {TEXT_3};")
+
+    def _on_chat_enabled(self, on):
+        on = bool(on)
+        self.cfg["chat_ocr_enabled"] = on
+        save_config(self.cfg)
+        self._chat_baseline = None
+        self._chat_dirty_sig = None
+        self._chat_sync_timer()
+        if on and not self._chat_region():
+            self._notify_idle(f"聊天框识别已开启：按住 {self._chat_key_name()} 拖动框选聊天区域")
+
+    def _start_chat_key_capture(self):
+        if self._capturing_ptt or self._capturing_chat_key:
+            return
+        self._capturing_chat_key = True
+        self.btn_chat_key.setText("请按新按键…")
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        self.btn_chat_key.setFocus()
+
+    def _cancel_chat_key_capture(self):
+        if not self._capturing_chat_key:
+            return
+        self._capturing_chat_key = False
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        if hasattr(self, "btn_chat_key"):
+            self.btn_chat_key.setText(self._chat_key_name())
+
+    def _finish_chat_key_capture(self, vk):
+        self._capturing_chat_key = False
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
+        try:
+            vk = int(vk)
+        except (TypeError, ValueError):
+            self._sync_chat_ui()
+            return
+        if not (1 <= vk <= 254):
+            self._sync_chat_ui()
+            return
+        self.cfg["chat_hotkey"] = vk
+        save_config(self.cfg)
+        self._chat_key_down = bool(hotkey.is_down(vk))   # 防止设置完还按着立刻弹出遮罩
+        log.info("chat_hotkey -> %s (%d)", hotkey.vk_name(vk), vk)
+        self._sync_chat_ui()
+        self._notify_idle(f"聊天框框选热键已设为 {hotkey.vk_name(vk)}")
+
+    def _poll_chat_hotkey(self):
+        if self._capturing_ptt or self._capturing_chat_key:
+            self._chat_key_down = bool(hotkey.is_down(self._chat_vk()))
+            return
+        down = bool(hotkey.is_down(self._chat_vk()))
+        rising = down and not self._chat_key_down
+        self._chat_key_down = down
+        if rising and self._chat_enabled() and self._chat_selector is None:
+            self._start_chat_region_select(manual=False)
+
+    def _start_chat_region_select(self, manual=False):
+        if self._chat_selector is not None or not chat_ocr._HAS_QT:
+            return
+        vk = self._chat_vk()
+        sel = RegionSelector(vk, hotkey.vk_name(vk), require_key=not manual)
+        sel.selected.connect(self._on_chat_region_selected)
+        sel.cancelled.connect(self._on_chat_region_cancelled)
+        self._chat_selector = sel
+        self._chat_poll_timer.stop()
+        sel.start()
+        log.info("chat region select start (manual=%s)", bool(manual))
+
+    def _cleanup_chat_selector(self):
+        sel = self._chat_selector
+        self._chat_selector = None
+        if sel is not None:
+            try:
+                sel.close()
+                sel.deleteLater()
+            except Exception:
+                pass
+        self._chat_sync_timer()
+
+    def _on_chat_region_selected(self, rect):
+        try:
+            x, y, w, h = [int(v) for v in rect]
+        except (TypeError, ValueError):
+            self._cleanup_chat_selector()
+            return
+        self.cfg["chat_region"] = [x, y, w, h]
+        save_config(self.cfg)
+        self._chat_baseline = None
+        self._chat_dirty_sig = None
+        self._chat_dirty_since = 0.0
+        log.info("chat_region -> %d,%d %dx%d", x, y, w, h)
+        self._cleanup_chat_selector()
+        self._sync_chat_ui()
+        self._notify_idle(f"聊天框区域已保存：{w}×{h}（字幕翻译运行时自动识别）")
+
+    def _on_chat_region_cancelled(self):
+        log.info("chat region select cancelled")
+        self._cleanup_chat_selector()
+        self._notify_idle("已取消框选聊天框区域")
+
+    def _chat_sync_timer(self):
+        if not hasattr(self, "_chat_poll_timer"):
+            return
+        want = bool(self.running and self._chat_enabled() and self._chat_region()
+                    and self._chat_selector is None)
+        if want:
+            if not self._chat_poll_timer.isActive():
+                self._chat_poll_timer.start()
+        else:
+            self._chat_poll_timer.stop()
+            self._chat_baseline = None
+            self._chat_dirty_sig = None
+            self._chat_dirty_since = 0.0
+
+    def _chat_reset_track(self):
+        self._chat_lines = []
+        self._chat_seen.clear()
+        self._chat_baseline = None
+        self._chat_dirty_sig = None
+        self._chat_dirty_since = 0.0
+        self._chat_busy = False
+        self._chat_seq += 1
+
+    def _grab_chat_pixmap(self, region):
+        """截取区域坐标对应的屏幕图像（处理高 DPI 缩放）；失败返回 None。"""
+        try:
+            x, y, w, h = [int(v) for v in region]
+        except (TypeError, ValueError):
+            return None
+        scr = QGuiApplication.screenAt(QPoint(x + w // 2, y + h // 2)) or QGuiApplication.primaryScreen()
+        if scr is None:
+            return None
+        sg = scr.geometry()
+        rect = QRect(x, y, w, h).intersected(sg)
+        if rect.width() < 8 or rect.height() < 8:
+            return None
+        full = scr.grabWindow(0)
+        if full.isNull() or sg.width() <= 0 or sg.height() <= 0:
+            return None
+        sx = full.width() / float(sg.width())
+        sy = full.height() / float(sg.height())
+        px = int(round((rect.x() - sg.x()) * sx))
+        py = int(round((rect.y() - sg.y()) * sy))
+        pw = int(round(rect.width() * sx))
+        ph = int(round(rect.height() * sy))
+        px = max(0, min(px, full.width() - 1))
+        py = max(0, min(py, full.height() - 1))
+        pw = max(1, min(pw, full.width() - px))
+        ph = max(1, min(ph, full.height() - py))
+        crop = full.copy(px, py, pw, ph)
+        return None if crop.isNull() else crop
+
+    def _chat_signature(self):
+        region = self._chat_region()
+        if not region:
+            return None
+        pix = self._grab_chat_pixmap(region)
+        if pix is None:
+            return None
+        img = pix.toImage().scaled(
+            64, 32, Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_Grayscale8)
+        bpl = img.bytesPerLine()
+        raw = bytes(img.constBits())
+        out = bytearray()
+        for row in range(32):
+            start = row * bpl
+            out.extend(raw[start:start + 64])
+        return bytes(out)
+
+    @staticmethod
+    def _chat_changed(a, b):
+        if a is None or b is None or a == b:
+            return False
+        diff = 0
+        for x, y in zip(a, b):
+            if abs(x - y) >= 18:
+                diff += 1
+                if diff >= 4:      # 至少 4 个缩略格变化才算内容变化（忽略光标闪烁等）
+                    return True
+        return False
+
+    def _chat_poll(self):
+        if not (self.running and self._chat_enabled() and self._chat_region()):
+            return
+        if self._chat_selector is not None or self._chat_busy or not self._current_key():
+            return
+        try:
+            sig = self._chat_signature()
+        except Exception:
+            sig = None
+        if sig is None:
+            return
+        now = time.time()
+        if self._chat_baseline is None:
+            self._chat_baseline = sig
+            return
+        if not self._chat_changed(self._chat_baseline, sig):
+            self._chat_dirty_sig = None
+            return
+        if self._chat_dirty_sig is None or self._chat_changed(self._chat_dirty_sig, sig):
+            self._chat_dirty_sig = sig
+            self._chat_dirty_since = now
+            return
+        if now - self._chat_dirty_since < 0.45:
+            return
+        if now - self._chat_last_call < 4.0:
+            return
+        if self._fire_chat_ocr():
+            self._chat_baseline = sig
+            self._chat_dirty_sig = None
+
+    def _fire_chat_ocr(self):
+        region = self._chat_region()
+        key = self._current_key()
+        if not region or not key or self._chat_busy:
+            return False
+        pix = self._grab_chat_pixmap(region)
+        if pix is None:
+            return False
+        w, h = pix.width(), pix.height()
+        factor = min(2.0, 1600.0 / float(max(1, w, h)))
+        if abs(factor - 1.0) > 0.05:
+            pix = pix.scaled(max(1, int(round(w * factor))), max(1, int(round(h * factor))),
+                             Qt.AspectRatioMode.IgnoreAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
+        buf = QBuffer()
+        if not buf.open(QIODevice.OpenModeFlag.WriteOnly):
+            return False
+        ok = pix.save(buf, "PNG")
+        png = bytes(buf.data())
+        buf.close()
+        if not ok or not png:
+            return False
+        self._chat_seq += 1
+        seq = self._chat_seq
+        self._chat_busy = True
+        self._chat_last_call = time.time()
+        log.info("chat ocr request #%d crop=%dx%d %.0fKB", seq, w, h, len(png) / 1024.0)
+        worker = ChatOcrThread(
+            seq, png, key, self.cfg.get("proxy", ""),
+            on_done=lambda s, m, e: self.chat_ocr_done.emit(s, m, e))
+        worker.start()
+        return True
+
+    def _on_chat_ocr_done(self, seq, msgs, err):
+        if seq != self._chat_seq:
+            return
+        self._chat_busy = False
+        if not self.running:
+            return
+        if msgs is None:
+            log.warning("chat ocr failed: %s", err[:200])
+            return
+        added = 0
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            src = str(m.get("src") or "").strip()
+            dst = str(m.get("dst") or "").strip()
+            if not src or not dst or src in self._chat_seen:
+                continue
+            self._chat_seen.append(src)
+            self._chat_lines.append(f"[聊天] {dst}")
+            added += 1
+            log.info("chat msg: %s => %s", src[:70], dst[:90])
+        if added:
+            if len(self._chat_lines) > 8:
+                del self._chat_lines[:-8]
+            self._refresh_overlay()
 
     def _apply_overlay_style(self):
         for ov in (self.overlay, self.overlay_v):
@@ -2714,6 +3112,7 @@ class MainWindow(QMainWindow):
         self._save_controls()
         self.buf.reset()
         self._reset_sub_track()
+        self._chat_reset_track()
         self._finalizer = None
         self._asr_client = None
         self._asr_q = None
@@ -2778,6 +3177,7 @@ class MainWindow(QMainWindow):
         self.timer.start()
         self._set_status("connecting", "连接中…")
         self.overlay.set_placeholder("待命")   # 字幕框立刻出现「待命」，第一句字幕后自动替换
+        self._chat_sync_timer()
         self._refresh_overlay()
         return True
 
@@ -2809,6 +3209,7 @@ class MainWindow(QMainWindow):
         self._audio_fanout = None
         self._asr_q = None
         self._reset_sub_track()
+        self._chat_reset_track()
         self._stop_team_monitor()
         self.audio_q = None
         self._sess_sig = None
@@ -2930,12 +3331,14 @@ class MainWindow(QMainWindow):
         self._sub_live_cur = ""
         self._sub_final_seq = 0
         self._sub_done_count = sub_done
+        self._chat_lines = []
         for ov in (self.overlay, self.overlay_v):
             ov.set_content([], "", "")
             ov.set_preview(None)
         self._preview_overlay = None
         self.overlay.set_placeholder("待命" if (placeholders and self.running) else "")
         self.overlay_v.set_placeholder("待命" if (placeholders and self.voice_running) else "")
+        self._chat_sync_timer()
 
     def _clear(self):
         # 正在翻译的方向清空后退回「待命」；已停止的方向保持隐藏
@@ -3352,13 +3755,14 @@ class MainWindow(QMainWindow):
         if self._previewing:
             return
         pairs = self._glossary()
+        chat_lines = list(self._chat_lines)
         if self._finalizer_active:
             lines, cur = self._sub_display()
-            lines = [self._apply_glossary(x, pairs) for x in lines]
+            lines = [self._apply_glossary(x, pairs) for x in lines] + chat_lines
             cur = self._apply_glossary(cur, pairs)
             self.overlay.set_content(lines, cur, self._sub_src_tail())
         else:
-            lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines]
+            lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines] + chat_lines
             dst_cur = self._apply_glossary(self.buf.dst_cur, pairs)
             self.overlay.set_content(lines, dst_cur, self.buf.src_tail())
         # 中翻外走独立悬浮窗：外语译文大字 + 中文原话小字（游戏场景做术语特化校正）

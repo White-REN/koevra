@@ -187,6 +187,9 @@ DEFAULTS = {
     "voice_input_mode": "ptt", # 中文→外语触发方式：ptt 按住说话（松开复制到剪贴板）/ continuous 常开连续翻译
     "ptt_key": 0x77,           # 按住说话的全局触发键（Windows 虚拟键码，默认 F8=0x77）
     "ptt_stream": True,        # 按住说话：按住期间流式转写（gemini-transcribe-live-1），失败/超时回退离线转写
+    "chat_ocr_enabled": True,  # 游戏聊天框识别：字幕翻译运行时检测选定区域变化并 OCR + 翻译
+    "chat_hotkey": 0x78,       # 聊天框框选热键（默认 F9=0x78），按住拖动框选区域
+    "chat_region": None,       # 聊天框区域 [x, y, w, h]（虚拟桌面逻辑坐标）；None=未框选
     "voice_prompts": {},       # 各目标语言的翻译提示词
     "sub_threshold": 0,        # 字幕方向收音阈值（电平百分比 0-80，0=关闭；低于阈值不送去翻译）
     "voice_threshold": 0,      # 语音输入方向麦克风阈值（电平百分比 0-80，0=关闭）
@@ -323,6 +326,23 @@ def load_config():
     cfg["proxy"] = str(cfg.get("proxy") or "").strip()
     cfg["valorant_terms"] = bool(cfg.get("valorant_terms", True))
     cfg["ptt_stream"] = bool(cfg.get("ptt_stream", True))
+    # 聊天框识别：开关 / 框选热键 / 区域坐标
+    cfg["chat_ocr_enabled"] = bool(cfg.get("chat_ocr_enabled", True))
+    try:
+        chk = int(cfg.get("chat_hotkey", 0x78))
+    except (TypeError, ValueError):
+        chk = 0x78
+    cfg["chat_hotkey"] = chk if 1 <= chk <= 254 else 0x78
+    reg = cfg.get("chat_region")
+    clean_reg = None
+    if isinstance(reg, (list, tuple)) and len(reg) == 4:
+        try:
+            x, y, w, h = [int(v) for v in reg]
+            if w >= 40 and h >= 24:
+                clean_reg = [x, y, w, h]
+        except (TypeError, ValueError):
+            clean_reg = None
+    cfg["chat_region"] = clean_reg
     return cfg
 
 

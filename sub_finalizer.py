@@ -24,6 +24,7 @@ import urllib.request
 
 import websockets
 
+import model_quota
 import netproxy
 
 log = logging.getLogger("valo")
@@ -443,6 +444,10 @@ class SentenceFinalizer(threading.Thread):
                 return None, "invalid output: " + out.replace("\n", " ")[:100]
             return clean, ""
         except urllib.error.HTTPError as e:
+            if e.code == 429:
+                model_quota.mark_rate_limited(spec["name"], 60)
+            elif e.code >= 500:
+                model_quota.mark_rate_limited(spec["name"], 15)
             body = ""
             try:
                 body = e.read().decode("utf-8", "replace")[:200].replace("\n", " ")
@@ -460,6 +465,11 @@ class SentenceFinalizer(threading.Thread):
             idx, spec = self._pick_model(invalid)
             if spec is None:
                 return None
+            # 与聊天框识别共用每模型 13 RPM / 480 次每24h 的本地配额；整句重译优先，最多等 1.5s
+            if not model_quota.acquire(spec["name"], timeout=1.5):
+                log.info("finalizer %s local quota busy, skip", spec["name"])
+                invalid.add(spec["name"])
+                continue
             out, err = self._call_model(spec, text)
             if out:
                 log.info("finalizer ok: model=%s in=%d out=%d",

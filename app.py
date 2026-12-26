@@ -74,6 +74,9 @@ def run_selftest():
         win = MainWindow(cfg, overlay, AppSignals(), icon)
         result["checks"]["window"] = [win.windowTitle(), win.width(), win.height()]
         result["checks"]["scene_items"] = list(getattr(win.scene_seg, "_items", []))
+        result["checks"]["chat_ocr_card"] = bool(
+            hasattr(win, "chk_chat_ocr") and hasattr(win, "btn_chat_region")
+            and hasattr(win, "btn_chat_key"))
         from audio_capture import list_devices
         devices = list_devices()
         result["checks"]["audio_devices"] = len(devices)
