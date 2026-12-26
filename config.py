@@ -122,12 +122,14 @@ DEFAULT_PROMPTS = {
 DEFAULT_SYSTEM_PROMPT = DEFAULT_PROMPT_GAME
 
 # ---------- 字幕样式：外翻中（sub）与中翻外（voice）各一套 ----------
-STYLE_KEYS = ("font_size", "max_lines", "bg_opacity", "overlay_width", "show_source", "furigana")
+STYLE_KEYS = ("font_size", "max_lines", "bg_opacity", "overlay_width", "auto_width",
+              "show_source", "furigana")
 STYLE_DEFAULTS = {
     "font_size": 22,        # 主体字号（像素）
     "max_lines": 3,         # 悬浮窗最多显示几行文字（译文 + 原文合计，自动换行也计入）
     "bg_opacity": 55,       # 背景不透明度（%）
-    "overlay_width": 760,   # 悬浮窗宽度（像素）
+    "overlay_width": 760,   # 手动模式宽度（像素）；auto_width=True 时忽略
+    "auto_width": True,     # 宽度自适应：贴合文字长度，长句最多铺满屏幕（两边留 16px）
     "show_source": True,    # 是否显示原文小字
     "furigana": True,       # 日语原文汉字上方是否标假名（仅外翻中）
 }
@@ -150,6 +152,7 @@ def _norm_style(raw):
         "max_lines": _int("max_lines", 1, 5),
         "bg_opacity": _int("bg_opacity", 10, 90),
         "overlay_width": _int("overlay_width", 480, 1200),
+        "auto_width": bool(raw.get("auto_width", True)),
         "show_source": bool(raw.get("show_source", True)),
         "furigana": bool(raw.get("furigana", True)),
     }
@@ -175,10 +178,13 @@ DEFAULTS = {
     "max_lines": 3,
     "bg_opacity": 55,
     "overlay_width": 760,
+    "auto_width": True,
     "overlay_x": None,          # 外翻中悬浮窗位置
     "overlay_y": None,
+    "overlay_cx": None,         # 外翻中悬浮窗水平中心（自适应宽度时用于重启还原）
     "voice_overlay_x": None,    # 中翻外悬浮窗位置（独立窗口）
     "voice_overlay_y": None,
+    "voice_overlay_cx": None,
     "glossary": "A网站=A点\nB网站=B点\nC网站=C点",
     "system_prompt": DEFAULT_SYSTEM_PROMPT,
     "prompts": {},             # 各场景各自的提示词：{"game": "...", "live": "...", "video": "..."}

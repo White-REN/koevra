@@ -1440,7 +1440,7 @@ class MainWindow(QMainWindow):
             pass
 
     # ================= 页面 05：设置（密钥 / 样式 / 术语提示词 / 帮助） =================
-    def _slider_row(self, title, hint, minimum, maximum, value, fmt, on_change):
+    def _slider_row(self, title, hint, minimum, maximum, value, fmt, on_change, extras=()):
         s = QSlider(Qt.Orientation.Horizontal)
         s.setRange(minimum, maximum)
         s.setValue(int(value))
@@ -1451,7 +1451,7 @@ class MainWindow(QMainWindow):
         val.setFixedWidth(46)
         val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         s.valueChanged.connect(lambda x, l=val, f=fmt, cb=on_change: (l.setText(f(int(x))), cb(int(x))))
-        return s, self._row(title, hint, [s, val]), val
+        return s, self._row(title, hint, [*extras, s, val]), val
 
     def _style_card(self):
         card = Card()
@@ -1478,8 +1478,12 @@ class MainWindow(QMainWindow):
                                                               st["bg_opacity"], lambda x: f"{x}%", self._on_alpha)
         cv.addWidget(row)
         cv.addWidget(self._divider())
-        self.sl_width, row, self.lab_width = self._slider_row("字幕宽度", "悬浮窗宽度（像素）；两路同时显示时取更宽的一档", 480, 1200,
-                                                              st["overlay_width"], lambda x: f"{x}px", self._on_width)
+        self.chk_auto_width = Check("自适应")
+        self.chk_auto_width.setToolTip("默认开启：字幕框宽度按当前文字自动伸缩——短句收紧不占画面，长句最多铺满屏幕宽度（左右留 16px）；取消勾选后可用右侧滑块固定宽度")
+        self.sl_width, row, self.lab_width = self._slider_row(
+            "字幕宽度", "默认「自适应」：宽度贴合文字，短句收紧、长句最多铺满屏幕；取消勾选可手动固定宽度（480–1200px）；两路分别保存",
+            480, 1200, st["overlay_width"], lambda x: f"{x}px", self._on_width,
+            extras=[self.chk_auto_width])
         cv.addWidget(row)
         cv.addWidget(self._divider())
 
@@ -2104,6 +2108,7 @@ class MainWindow(QMainWindow):
         self.show_key.toggled.connect(lambda _on: self._apply_key_echo())
         self.chk_src.toggled.connect(self._on_show_src)
         self.chk_furigana.toggled.connect(self._on_furigana)
+        self.chk_auto_width.toggled.connect(self._on_auto_width)
         self.chk_terms.toggled.connect(self._on_terms_changed)
         self.scene_seg.changed.connect(self._on_scene_changed)
         self.team_monitor_slider.valueChanged.connect(self._on_team_monitor_volume)
@@ -2175,12 +2180,19 @@ class MainWindow(QMainWindow):
                 (self.sl_lines, self.lab_lines, "max_lines", lambda x: f"{x} 行", 1, 5),
                 (self.sl_alpha, self.lab_alpha, "bg_opacity", lambda x: f"{x}%", 10, 90),
                 (self.sl_width, self.lab_width, "overlay_width", lambda x: f"{x}px", 480, 1200))
+        auto_w = bool(st.get("auto_width", True))
         for sl, lab, key, fmt, lo, hi in rows:
             val = max(lo, min(hi, int(st.get(key, lo))))
             sl.blockSignals(True)
             sl.setValue(val)
             sl.blockSignals(False)
             lab.setText(fmt(val))
+        if hasattr(self, "chk_auto_width"):
+            self.chk_auto_width.blockSignals(True)
+            self.chk_auto_width.setChecked(auto_w)
+            self.chk_auto_width.blockSignals(False)
+            self.sl_width.setEnabled(not auto_w)
+            self.lab_width.setText("自动" if auto_w else f"{int(st.get('overlay_width', 760))}px")
         for chk, key in ((self.chk_src, "show_source"), (self.chk_furigana, "furigana")):
             chk.blockSignals(True)
             chk.setChecked(bool(st.get(key, True)))
@@ -2240,6 +2252,15 @@ class MainWindow(QMainWindow):
 
     def _on_width(self, v):
         self._style()["overlay_width"] = v
+        self._apply_overlay_style()
+        save_config(self.cfg)
+
+    def _on_auto_width(self, on):
+        on = bool(on)
+        self._style()["auto_width"] = on
+        if hasattr(self, "sl_width"):
+            self.sl_width.setEnabled(not on)
+            self.lab_width.setText("自动" if on else f"{int(self._style().get('overlay_width', 760))}px")
         self._apply_overlay_style()
         save_config(self.cfg)
 
@@ -2344,9 +2365,12 @@ class MainWindow(QMainWindow):
         self._notify_idle(f"使用场景已切换为{SCENES[index][1]}，重新开始翻译后生效")
 
     def _on_overlay_moved(self, kind, x, y, w):
-        kx, ky = ("voice_overlay_x", "voice_overlay_y") if kind == "voice" else ("overlay_x", "overlay_y")
+        is_voice = kind == "voice"
+        kx, ky = ("voice_overlay_x", "voice_overlay_y") if is_voice else ("overlay_x", "overlay_y")
+        cx_key = "voice_overlay_cx" if is_voice else "overlay_cx"
         self.cfg[kx] = int(x)
         self.cfg[ky] = int(y)
+        self.cfg[cx_key] = int(x) + int(w) // 2
         save_config(self.cfg)
 
     def _overlay_for(self, kind):
