@@ -3334,6 +3334,7 @@ class MainWindow(QMainWindow):
         self._chat_lines = []
         for ov in (self.overlay, self.overlay_v):
             ov.set_content([], "", "")
+            ov.set_chat([])
             ov.set_preview(None)
         self._preview_overlay = None
         self.overlay.set_placeholder("待命" if (placeholders and self.running) else "")
@@ -3758,13 +3759,15 @@ class MainWindow(QMainWindow):
         chat_lines = list(self._chat_lines)
         if self._finalizer_active:
             lines, cur = self._sub_display()
-            lines = [self._apply_glossary(x, pairs) for x in lines] + chat_lines
+            lines = [self._apply_glossary(x, pairs) for x in lines]
             cur = self._apply_glossary(cur, pairs)
             self.overlay.set_content(lines, cur, self._sub_src_tail())
         else:
-            lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines] + chat_lines
+            lines = [self._apply_glossary(d, pairs) for d in self.buf.dst_lines]
             dst_cur = self._apply_glossary(self.buf.dst_cur, pairs)
             self.overlay.set_content(lines, dst_cur, self.buf.src_tail())
+        # 聊天框识别的输出单独放在悬浮窗下方聊天区（与上方语音字幕分区分开，不混排）
+        self.overlay.set_chat(chat_lines)
         # 中翻外走独立悬浮窗：外语译文大字 + 中文原话小字（游戏场景做术语特化校正）
         self.overlay_v.set_content(
             [self._apply_voice_terms(x) for x in self.voice_buf.dst_lines],

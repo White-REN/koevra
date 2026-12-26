@@ -63,8 +63,11 @@ class SubtitleOverlay(QWidget):
     GAP_SRC = 6
     GAP_BLOCK = 10
     GAP_SRCLINE = 12
+    GAP_CHAT_TOP = 9          # 语音区与聊天区之间分隔线的上方间距
+    GAP_CHAT_BOTTOM = 7       # 分隔线下方到聊天文字的间距
     GAP_RUBY = 2
     SENT_GAP = "  "            # 同一段里句子之间的空隙（两个空格，稍微隔开）
+    CHAT_MAX_LINES = 3         # 下方聊天区最多显示几行（同时不超过样式里的 max_lines）
     BOTTOM_MARGIN = {"sub": 130, "voice": 130 + 170}   # 首次出现的默认离屏底距离
 
     def __init__(self, cfg, kind="sub"):
@@ -72,9 +75,10 @@ class SubtitleOverlay(QWidget):
         self.cfg = cfg
         self.kind = "voice" if kind == "voice" else "sub"
         self.locked = True
-        self._lines = []       # 已收尾的译文行
-        self._dst_cur = ""     # 正在增长的译文
+        self._lines = []       # 上方语音区：已收尾的译文行
+        self._dst_cur = ""     # 上方语音区：正在增长的译文
         self._src_tail = ""    # 底部原文小字（外翻中=原文；中翻外=中文原话）
+        self._chat_lines = []  # 下方聊天区：聊天框识别出的消息（与语音区分开排版，不混在一起）
         self._items = []
         self._height = 48
         self._width = self._style_width()
@@ -211,6 +215,17 @@ class SubtitleOverlay(QWidget):
     def set_voice_content(self, v_lines, v_cur, v_src):
         """旧接口名，等价于 set_content：语音窗口传入外语译文与中文原话。"""
         self.set_content(v_lines, v_cur, v_src)
+
+    def set_chat(self, lines):
+        """下方聊天区内容（与上方语音字幕分开排版，同一悬浮窗内上下分区、整体移动）。"""
+        lines = [str(x).strip() for x in (lines or []) if str(x).strip()]
+        if lines == self._chat_lines:
+            return
+        self._chat_lines = lines
+        self._recalc(keep_bottom=True)
+        self._sync_visibility()
+        self._sync_ph_anim()
+        self.update()
 
     def set_preview(self, preview):
         """preview: dict(lines=[str], dst=str, src=str, kind="sub"|"voice") 或 None；kind 不匹配的预览忽略。"""
@@ -418,6 +433,26 @@ class SubtitleOverlay(QWidget):
                 items.append({"kind": "vsrc" if src_kind == "vsrc" else "src_plain",
                               "text": ln, "live": src_live, "y": y, "h": src_lh})
             y += items[-1]["h"]
+
+        # 3) 下方聊天区：与上方语音字幕完全分开排版（同一窗口内上下分区，整体移动）
+        chat_lines = [] if self._preview is not None else self._chat_lines
+        chat_rows = []
+        if chat_lines:
+            for t in chat_lines:
+                for ln in _wrap_plain(t, f_dst, inner_w):
+                    if ln:
+                        chat_rows.append(ln)
+            chat_budget = max(1, min(self.CHAT_MAX_LINES, max_lines))
+            if len(chat_rows) > chat_budget:
+                chat_rows = chat_rows[-chat_budget:]
+        if chat_rows:
+            if items:
+                y += self.GAP_CHAT_TOP
+                items.append({"kind": "chat_divider", "y": y, "h": 1})
+                y += 1 + self.GAP_CHAT_BOTTOM
+            chat_h = dst_lh * len(chat_rows)
+            items.append({"kind": "chat", "rows": chat_rows, "y": y, "h": chat_h})
+            y += chat_h
         height = max(44, y + self.PAD_Y)
         return items, height
 
@@ -499,6 +534,18 @@ class SubtitleOverlay(QWidget):
                 p.drawText(x, ty + 1, it["text"])
                 p.setPen(QColor(255, 255, 255, 205 if it["live"] else 170))
                 p.drawText(x, ty, it["text"])
+            elif kind == "chat_divider":
+                p.setPen(QPen(QColor(255, 255, 255, 46), 1))
+                p.drawLine(int(x), int(it["y"]), int(self.width() - self.PAD_X), int(it["y"]))
+            elif kind == "chat":
+                p.setFont(f_dst)
+                for i, text in enumerate(it["rows"]):
+                    ty = it["y"] + i * dst_lh + fm_dst.ascent()
+                    p.setPen(QColor(0, 0, 0, 165))
+                    p.drawText(x, ty + 1, text)
+                    # 聊天区用偏冷的浅蓝白色，和上方纯白语音字幕区分开
+                    p.setPen(QColor(205, 224, 255, 238))
+                    p.drawText(x, ty, text)
             elif kind == "vdst_ruby":
                 p.setFont(f_dst)
                 for r in it["rows"]:
