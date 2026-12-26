@@ -110,8 +110,6 @@ class MainWindow(QMainWindow):
         self._sub_done_count = 0    # 本次会话已出最终稿（含失败回退）的句数
         # 聊天框识别：区域变化检测 + 视觉 OCR/翻译，结果显示在字幕流里（前缀 [聊天]）
         self._chat_selector = None
-        self._chat_key_down = False
-        self._capturing_chat_key = False
         self._chat_busy = False
         self._chat_seq = 0
         self._chat_baseline = None
@@ -230,11 +228,7 @@ class MainWindow(QMainWindow):
         self._popup_timer.timeout.connect(self._sync_popup_state)
         self._popup_timer.start()
 
-        # 聊天框识别：常驻热键轮询（按住热键 → 出现遮罩开始框选）+ 运行期区域变化轮询
-        self._chat_key_timer = QTimer(self)
-        self._chat_key_timer.setInterval(45)
-        self._chat_key_timer.timeout.connect(self._poll_chat_hotkey)
-        self._chat_key_timer.start()
+        # 聊天框识别：运行期区域变化轮询（框选由 02 页「框选区域」按钮触发，不再用热键）
         self._chat_poll_timer = QTimer(self)
         self._chat_poll_timer.setInterval(400)
         self._chat_poll_timer.timeout.connect(self._chat_poll)
@@ -1638,19 +1632,17 @@ class MainWindow(QMainWindow):
             "与整句重译共用每模型 13 次/分钟、480 次/24 小时的本地限流）",
             [self.chk_chat_ocr]))
         cv.addWidget(self._divider())
-        self.btn_chat_key = Btn("F9", "standard", height=30, padx=12)
-        self.btn_chat_key.setToolTip("聊天框框选热键（点击后按下新按键完成设置）")
         self.btn_chat_region = Btn("框选区域", "standard", height=30, padx=12)
-        self.btn_chat_region.setToolTip("点击后在主屏拖动鼠标框选聊天消息区域；也可以随时按住框选热键直接框选")
+        self.btn_chat_region.setToolTip("点击后在主屏拖动鼠标框选聊天消息区域，松开鼠标保存（Esc / 右键取消）")
         self.chat_region_label = QLabel("未框选")
         self.chat_region_label.setFont(font_mono(8))
         self.chat_region_label.setStyleSheet(f"color: {TEXT_3};")
         self.chat_region_label.setMinimumWidth(150)
         cv.addWidget(self._row(
             "框选聊天区域",
-            "按住右侧热键出现全屏遮罩 → 拖动鼠标框出聊天消息区域 → 松开热键保存（Esc / 右键取消）；只想框选时，可随时长按热键重框。"
+            "点「框选区域」出现全屏遮罩 → 拖动鼠标框出聊天消息区域 → 松开鼠标保存（Esc / 右键取消）；需要重框时再点一次。"
             "只在主屏生效，游戏请用无边框/窗口化全屏，否则遮罩可能被游戏盖住",
-            [self.btn_chat_key, self.btn_chat_region, self.chat_region_label]))
+            [self.btn_chat_region, self.chat_region_label]))
         return card
 
     def _help_block(self, title, body):
@@ -1919,30 +1911,6 @@ class MainWindow(QMainWindow):
 
     def eventFilter(self, obj, event):  # noqa: N802
         et = event.type()
-        if self._capturing_chat_key:
-            if et == QEvent.Type.KeyPress:
-                if event.isAutoRepeat():
-                    return True
-                if event.key() == Qt.Key.Key_Escape:
-                    self._cancel_chat_key_capture()
-                else:
-                    vk = int(event.nativeVirtualKey() or 0)
-                    if vk:
-                        self._finish_chat_key_capture(vk)
-                    else:
-                        self._cancel_chat_key_capture()
-                return True
-            if et == QEvent.Type.KeyRelease:
-                return True
-            if et == QEvent.Type.MouseButtonPress:
-                btn = event.button()
-                if btn == Qt.MouseButton.BackButton:
-                    self._finish_chat_key_capture(hotkey.MOUSE_BACK_VK)
-                elif btn == Qt.MouseButton.ForwardButton:
-                    self._finish_chat_key_capture(hotkey.MOUSE_FWD_VK)
-                elif btn == Qt.MouseButton.LeftButton:
-                    self._cancel_chat_key_capture()
-                return True
         if self._capturing_ptt:
             if et == QEvent.Type.KeyPress:
                 if event.isAutoRepeat():
@@ -2205,8 +2173,7 @@ class MainWindow(QMainWindow):
         self.chk_furigana.toggled.connect(self._on_furigana)
         self.chk_terms.toggled.connect(self._on_terms_changed)
         self.chk_chat_ocr.toggled.connect(self._on_chat_enabled)
-        self.btn_chat_key.clicked.connect(self._start_chat_key_capture)
-        self.btn_chat_region.clicked.connect(lambda: self._start_chat_region_select(manual=True))
+        self.btn_chat_region.clicked.connect(self._start_chat_region_select)
         self.scene_seg.changed.connect(self._on_scene_changed)
         self.team_monitor_slider.valueChanged.connect(self._on_team_monitor_volume)
         self.scene_seg2.changed.connect(self._on_scene_changed)
@@ -2454,17 +2421,7 @@ class MainWindow(QMainWindow):
     def _overlay_for(self, kind):
         return self.overlay_v if kind == "voice" else self.overlay
 
-    # ================= 聊天框识别（热键框选 + 区域变化检测 + 视觉 OCR/翻译） =================
-    def _chat_vk(self):
-        try:
-            v = int(self.cfg.get("chat_hotkey", 0x78))
-        except (TypeError, ValueError):
-            v = 0x78
-        return v if 1 <= v <= 254 else 0x78
-
-    def _chat_key_name(self):
-        return hotkey.vk_name(self._chat_vk())
-
+    # ================= 聊天框识别（按钮框选 + 区域变化检测 + 视觉 OCR/翻译） =================
     def _chat_region(self):
         reg = self.cfg.get("chat_region")
         if isinstance(reg, (list, tuple)) and len(reg) == 4:
@@ -2485,7 +2442,6 @@ class MainWindow(QMainWindow):
         self.chk_chat_ocr.blockSignals(True)
         self.chk_chat_ocr.setChecked(self._chat_enabled())
         self.chk_chat_ocr.blockSignals(False)
-        self.btn_chat_key.setText(self._chat_key_name())
         reg = self._chat_region()
         if reg:
             self.chat_region_label.setText(f"{reg[2]}×{reg[3]} @ {reg[0]},{reg[1]}")
@@ -2502,69 +2458,18 @@ class MainWindow(QMainWindow):
         self._chat_dirty_sig = None
         self._chat_sync_timer()
         if on and not self._chat_region():
-            self._notify_idle(f"聊天框识别已开启：按住 {self._chat_key_name()} 拖动框选聊天区域")
+            self._notify_idle("聊天框识别已开启：到 02 页点「框选区域」拖动鼠标框选聊天消息区域")
 
-    def _start_chat_key_capture(self):
-        if self._capturing_ptt or self._capturing_chat_key:
-            return
-        self._capturing_chat_key = True
-        self.btn_chat_key.setText("请按新按键…")
-        app = QApplication.instance()
-        if app is not None:
-            app.installEventFilter(self)
-        self.btn_chat_key.setFocus()
-
-    def _cancel_chat_key_capture(self):
-        if not self._capturing_chat_key:
-            return
-        self._capturing_chat_key = False
-        app = QApplication.instance()
-        if app is not None:
-            app.removeEventFilter(self)
-        if hasattr(self, "btn_chat_key"):
-            self.btn_chat_key.setText(self._chat_key_name())
-
-    def _finish_chat_key_capture(self, vk):
-        self._capturing_chat_key = False
-        app = QApplication.instance()
-        if app is not None:
-            app.removeEventFilter(self)
-        try:
-            vk = int(vk)
-        except (TypeError, ValueError):
-            self._sync_chat_ui()
-            return
-        if not (1 <= vk <= 254):
-            self._sync_chat_ui()
-            return
-        self.cfg["chat_hotkey"] = vk
-        save_config(self.cfg)
-        self._chat_key_down = bool(hotkey.is_down(vk))   # 防止设置完还按着立刻弹出遮罩
-        log.info("chat_hotkey -> %s (%d)", hotkey.vk_name(vk), vk)
-        self._sync_chat_ui()
-        self._notify_idle(f"聊天框框选热键已设为 {hotkey.vk_name(vk)}")
-
-    def _poll_chat_hotkey(self):
-        if self._capturing_ptt or self._capturing_chat_key:
-            self._chat_key_down = bool(hotkey.is_down(self._chat_vk()))
-            return
-        down = bool(hotkey.is_down(self._chat_vk()))
-        rising = down and not self._chat_key_down
-        self._chat_key_down = down
-        if rising and self._chat_enabled() and self._chat_selector is None:
-            self._start_chat_region_select(manual=False)
-
-    def _start_chat_region_select(self, manual=False):
+    def _start_chat_region_select(self):
         if self._chat_selector is not None or not chat_ocr._HAS_QT:
             return
-        vk = self._chat_vk()
-        sel = RegionSelector(vk, hotkey.vk_name(vk), require_key=not manual)
+        sel = RegionSelector()
         sel.selected.connect(self._on_chat_region_selected)
         sel.cancelled.connect(self._on_chat_region_cancelled)
         self._chat_selector = sel
         self._chat_poll_timer.stop()
         sel.start()
-        log.info("chat region select start (manual=%s)", bool(manual))
+        log.info("chat region select start")
 
     def _cleanup_chat_selector(self):
         sel = self._chat_selector

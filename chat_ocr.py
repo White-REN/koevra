@@ -259,16 +259,13 @@ except Exception:  # noqa: BLE001
 
 if _HAS_QT:
     class RegionSelector(QWidget):
-        """全屏半透明遮罩：按住热键期间拖出矩形，松开热键确认，Esc/右键取消。"""
+        """全屏半透明遮罩：拖动鼠标拖出矩形，松开鼠标确认，Esc/右键取消（不需要热键）。"""
 
         selected = Signal(object)   # [x, y, w, h]（虚拟桌面逻辑坐标）
         cancelled = Signal()
 
-        def __init__(self, vk, key_name, require_key=True):
+        def __init__(self):
             super().__init__(None)
-            self.vk = int(vk)
-            self.key_name = key_name
-            self._require_key = bool(require_key)
             self._drag_start = None
             self._dragging = False
             self._rect = None
@@ -337,9 +334,6 @@ if _HAS_QT:
             import hotkey
             if hotkey.is_down(0x1B):          # Esc 取消
                 self._finish_cancel()
-                return
-            if self._require_key and not hotkey.is_down(self.vk):   # 松开热键：确认（矩形太小则取消）
-                self._finish_ok()
 
         def mousePressEvent(self, e):  # noqa: N802
             if e.button() == Qt.MouseButton.RightButton:
@@ -362,14 +356,8 @@ if _HAS_QT:
                 if self._drag_start is not None:
                     self._rect = QRect(self._drag_start, e.position().toPoint()).normalized()
                 self.update()
-                if not self._require_key:
-                    # 设置页按钮启动的“点一下框选”模式：松开鼠标直接确认
-                    self._finish_ok()
-                    return
-                # 鼠标已松开：如果热键也已经松开就立刻确认（否则继续等热键松开）
-                import hotkey
-                if not hotkey.is_down(self.vk):
-                    self._finish_ok()
+                # 松开鼠标直接确认（矩形太小则取消）
+                self._finish_ok()
 
         def keyPressEvent(self, e):  # noqa: N802
             if e.key() == Qt.Key.Key_Escape:
@@ -394,9 +382,7 @@ if _HAS_QT:
                     p.drawText(r.x() + 4, max(22, r.y() - 8), f"{g[2]} × {g[3]}")
             # 顶部提示条
             p.setFont(QFont("Microsoft YaHei UI", 13, QFont.Weight.DemiBold))
-            hint = ("按住 %s 并拖动鼠标框选聊天框  ·  松开 %s 确认  ·  Esc / 右键取消"
-                    % (self.key_name, self.key_name)) if self._require_key else \
-                   "拖动鼠标框选聊天框  ·  松开鼠标确认  ·  Esc / 右键取消"
+            hint = "拖动鼠标框选聊天框  ·  松开鼠标确认  ·  Esc / 右键取消"
             fm = p.fontMetrics()
             tw = fm.horizontalAdvance(hint)
             bw = min(self.width() - 40, tw + 44)
