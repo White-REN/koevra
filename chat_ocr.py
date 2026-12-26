@@ -80,6 +80,11 @@ CHAT_PROMPT = (
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\s*|\s*```$")
 # 助手口吻的误回复（把聊天原文当对话回应）要丢弃
 _META_RE = re.compile(r"(请发送|请提供|请给出|请告诉我).{0,16}(聊天|原文|内容)|无法识别|没有(可)?识别的")
+# 对象形式里可能出现的字段别名（模型偶尔不按 src/dst 输出）
+_SRC_KEYS = ("src", "original", "text", "source", "message", "msg", "content", "orig")
+_DST_KEYS = ("dst", "translation", "zh", "target", "zh_cn", "cn", "trans", "result")
+# 顶层对象里装列表的别名（除 messages 外）
+_LIST_KEYS = ("messages", "data", "items", "results", "chats", "list", "messages_list")
 # 系统消息 / 自动广播：前缀或典型内容命中就过滤
 _SYS_PREFIX_RE = re.compile(
     r"^\s*[\(\[（【]?\s*(?:システム|系统|系統|ブロードキャスト|广播|播報|播报|System|Broadcast|SYSTEM|BROADCAST)\s*[\)\]）】]?\s*[:：]?")
@@ -120,30 +125,100 @@ def _http_post(model, body, api_key, proxy_cfg, timeout=10.0):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _parse_messages(raw_text):
-    """解析模型返回的 JSON；返回 list[dict] 或 None（格式不对）。"""
+def _slice_between(text, left, right):
+    i = text.find(left)
+    j = text.rfind(right)
+    if i < 0 or j <= i:
+        return ""
+    return text[i:j + 1]
+
+
+def _decode_json_container(raw_text):
+    """从模型文本里取出 JSON 容器（dict 或 list）；失败返回 None。"""
     t = (raw_text or "").strip()
     if not t:
         return None
     t = _FENCE_RE.sub("", t).strip()
-    start = t.find("{")
-    end = t.rfind("}")
-    if start < 0 or end <= start:
+    if not t:
         return None
-    try:
-        obj = json.loads(t[start:end + 1])
-    except Exception:
+    # 优先尝试整段/按首个括号类型截取，其次另一个括号类型
+    order = ((("[", "]"), ("{", "}")) if t.startswith("[") else (("{", "}"), ("[", "]")))
+    for left, right in order:
+        for cand in (t, _slice_between(t, left, right)):
+            if not cand:
+                continue
+            try:
+                val = json.loads(cand)
+            except Exception:
+                continue
+            if isinstance(val, (dict, list)):
+                return val
+    return None
+
+
+def _extract_items(obj):
+    """把顶层 dict/list 归一成消息条目列表（保留 list 原元素）；结构不认返回 None。"""
+    if isinstance(obj, list):
+        return obj
+    if not isinstance(obj, dict):
         return None
-    items = obj.get("messages") if isinstance(obj, dict) else None
+    if "messages" in obj:
+        items = obj["messages"]
+        if isinstance(items, dict):
+            return [items]
+        if isinstance(items, list):
+            return items
+        return None
+    for k in _LIST_KEYS:
+        if k == "messages":
+            continue
+        v = obj.get(k)
+        if isinstance(v, list):
+            return v
+    # 模型直接输出单条消息对象 {"src": ..., "dst": ...}
+    if any(k in obj for k in _SRC_KEYS) and any(k in obj for k in _DST_KEYS):
+        return [obj]
+    return None
+
+
+def _pick(item, keys):
+    for k in keys:
+        v = item.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return str(v)
+    return ""
+
+
+def _parse_messages(raw_text):
+    """解析模型返回的 JSON；返回 list[dict] 或 None（格式不对）。
+
+    兼容：{"messages":[...]} / 顶层数组 [{"src","dst"}] / 元素为 [src, dst] 数组 /
+    单条 {"src","dst"} / 字段别名（original/text/source、translation/zh/target 等）。
+    合法空结果返回 []（= 画面里没有玩家聊天消息），与“格式不对”(None) 区分。
+    """
+    obj = _decode_json_container(raw_text)
+    if obj is None:
+        return None
+    items = _extract_items(obj)
     if not isinstance(items, list):
         return None
     out = []
     seen = set()
+    structural = 0
     for it in items[:30]:
-        if not isinstance(it, dict):
+        if isinstance(it, dict):
+            structural += 1
+            src = _pick(it, _SRC_KEYS)
+            dst = _pick(it, _DST_KEYS)
+        elif isinstance(it, (list, tuple)) and len(it) >= 2:
+            structural += 1
+            a, b = it[0], it[1]
+            src = a.strip() if isinstance(a, str) else ""
+            dst = b.strip() if isinstance(b, str) else ""
+        else:
             continue
-        src = str(it.get("src") or it.get("original") or it.get("text") or "").strip()
-        dst = str(it.get("dst") or it.get("translation") or it.get("zh") or "").strip()
         if not src or not dst:
             continue
         if _META_RE.search(dst):
@@ -160,11 +235,23 @@ def _parse_messages(raw_text):
             continue
         seen.add(key)
         out.append({"src": key, "dst": " ".join(dst.split())})
+    if items and not structural:
+        # 有元素但一个消息结构都不认（如 [1, 2]）：当格式错误处理，触发重试
+        return None
     return out
 
 
+def _extract_text(payload):
+    cands = payload.get("candidates") or []
+    if not cands:
+        raise RuntimeError("no candidates: " + json.dumps(payload, ensure_ascii=False)[:140])
+    parts = ((cands[0].get("content") or {}).get("parts") or [])
+    return "".join(p.get("text", "") for p in parts
+                   if isinstance(p, dict) and not p.get("thought")).strip()
+
+
 def recognize_chat(png_bytes, api_key, proxy_cfg="", timeout=10.0):
-    """返回 (messages 或 None, err)。只做一次视觉调用（按模型链回退）。"""
+    """返回 (messages 或 None, err)。同一模型返回非法 JSON 时先重试 1 次再回退下一模型。"""
     key = (api_key or "").strip()
     if not key:
         return None, "no api key"
@@ -176,10 +263,6 @@ def recognize_chat(png_bytes, api_key, proxy_cfg="", timeout=10.0):
     err = ""
     for spec in CHAT_MODELS:
         name = spec["name"]
-        if not model_quota.acquire(name, timeout=0):
-            err = f"{name}: local quota busy"
-            continue
-        _chat_record()
         gc = {"temperature": 0, "maxOutputTokens": 1536, "responseMimeType": "application/json"}
         if spec.get("think"):
             gc["thinkingConfig"] = dict(spec["think"])
@@ -190,36 +273,39 @@ def recognize_chat(png_bytes, api_key, proxy_cfg="", timeout=10.0):
             ]}],
             "generationConfig": gc,
         }
-        try:
-            payload = _http_post(name, body, key, proxy_cfg, timeout=timeout)
-            cands = payload.get("candidates") or []
-            if not cands:
-                raise RuntimeError("no candidates: " + json.dumps(payload, ensure_ascii=False)[:140])
-            parts = ((cands[0].get("content") or {}).get("parts") or [])
-            txt = "".join(p.get("text", "") for p in parts
-                          if isinstance(p, dict) and not p.get("thought")).strip()
-            msgs = _parse_messages(txt)
-            if msgs is None:
-                err = f"{name}: invalid json: {txt[:80]}"
-                log.warning("chat ocr %s", err)
-                continue
-            return msgs, ""
-        except urllib.error.HTTPError as e:
-            code = e.code
+        for attempt in range(2):
+            if not model_quota.acquire(name, timeout=0):
+                err = f"{name}: local quota busy" if attempt == 0 else f"{name}: invalid json (retry skipped: quota busy)"
+                break
+            _chat_record()
             try:
-                detail = e.read().decode("utf-8", "replace")[:160].replace("\n", " ")
-            except Exception:
-                detail = ""
-            if code == 429:
-                model_quota.mark_rate_limited(name, 90 if "day" in detail.lower() else 60)
-            elif code >= 500:
-                model_quota.mark_rate_limited(name, 20)
-            err = f"{name}: HTTP {code} {detail}"
-            log.warning("chat ocr %s", err)
-        except Exception as e:  # noqa: BLE001
-            netproxy.invalidate(proxy_cfg)
-            err = f"{name}: {type(e).__name__}: {e}"
-            log.warning("chat ocr %s", err)
+                payload = _http_post(name, body, key, proxy_cfg, timeout=timeout)
+                txt = _extract_text(payload)
+                msgs = _parse_messages(txt)
+                if msgs is None:
+                    err = f"{name}: invalid json: {txt[:80]}"
+                    log.warning("chat ocr %s%s", err,
+                                " (retrying same model once)" if attempt == 0 else "")
+                    continue
+                return msgs, ""
+            except urllib.error.HTTPError as e:
+                code = e.code
+                try:
+                    detail = e.read().decode("utf-8", "replace")[:160].replace("\n", " ")
+                except Exception:
+                    detail = ""
+                if code == 429:
+                    model_quota.mark_rate_limited(name, 90 if "day" in detail.lower() else 60)
+                elif code >= 500:
+                    model_quota.mark_rate_limited(name, 20)
+                err = f"{name}: HTTP {code} {detail}"
+                log.warning("chat ocr %s", err)
+                break  # HTTP 错误不重试，直接换下一个模型
+            except Exception as e:  # noqa: BLE001
+                netproxy.invalidate(proxy_cfg)
+                err = f"{name}: {type(e).__name__}: {e}"
+                log.warning("chat ocr %s", err)
+                break
     return None, err or "chat ocr unavailable"
 
 
