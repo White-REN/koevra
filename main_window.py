@@ -2734,22 +2734,27 @@ class MainWindow(QMainWindow):
         if msgs is None:
             log.warning("chat ocr failed: %s", err[:200])
             return
-        added = 0
+        # 聊天区镜像“当前聊天框里还看得见的消息”：消息被顶掉/聊天框清空后，旧行（包括测试时输入的内容）自动消失
+        new_lines = []
         for m in msgs:
             if not isinstance(m, dict):
                 continue
-            src = str(m.get("src") or "").strip()
-            dst = str(m.get("dst") or "").strip()
-            if not src or not dst or src in self._chat_seen:
+            src = " ".join(str(m.get("src") or "").split())
+            dst = " ".join(str(m.get("dst") or "").split())
+            if not src or not dst:
                 continue
-            self._chat_seen.append(src)
-            self._chat_lines.append(f"[聊天] {dst}")
-            added += 1
-            log.info("chat msg: %s => %s", src[:70], dst[:90])
-        if added:
-            if len(self._chat_lines) > 8:
-                del self._chat_lines[:-8]
-            self._refresh_overlay()
+            if src not in self._chat_seen:
+                self._chat_seen.append(src)
+                log.info("chat msg: %s => %s", src[:70], dst[:90])
+            new_lines.append(f"[聊天] {dst}")
+        if len(new_lines) > 8:
+            new_lines = new_lines[-8:]
+        if new_lines == self._chat_lines:
+            return
+        if not new_lines and self._chat_lines:
+            log.info("chat pane cleared (no messages visible)")
+        self._chat_lines = new_lines
+        self._refresh_overlay()
 
     def _apply_overlay_style(self):
         for ov in (self.overlay, self.overlay_v):
