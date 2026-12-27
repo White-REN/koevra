@@ -1516,7 +1516,7 @@ class MainWindow(QMainWindow):
         cv.addWidget(row)
         cv.addWidget(self._divider())
         self.sl_width, row, self.lab_width = self._slider_row(
-            "字幕框宽度", "预设的悬浮窗宽度（像素）；框宽度固定，里面的字幕文字会连续排版、自动换行铺满整行，句子之间用空格和句号稍微隔开",
+            "字幕框宽度", "预设的悬浮窗宽度（像素）；框宽度固定，外翻中每句一行（长句在框内自动换行），中翻外句子连续排版铺满整行（句间用空格和句号稍微隔开）",
             480, 1200, st["overlay_width"], lambda x: f"{x}px", self._on_width)
         cv.addWidget(row)
         cv.addWidget(self._divider())

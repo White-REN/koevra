@@ -127,7 +127,7 @@ STYLE_DEFAULTS = {
     "font_size": 22,        # 主体字号（像素）
     "max_lines": 3,         # 悬浮窗最多显示几行译文（自动换行也计入）
     "bg_opacity": 55,       # 背景不透明度（%）
-    "overlay_width": 760,   # 预设悬浮窗宽度（像素）；句子连续排版铺满这个框的宽度
+    "overlay_width": 760,   # 预设悬浮窗宽度（像素）；外翻中一句一行（长句换行），中翻外句子连续排版铺满框宽
     "show_source": True,    # 是否显示原文小字
     "furigana": True,       # 日语原文汉字上方是否标假名（仅外翻中）
 }

@@ -11,6 +11,9 @@
 行数约束只作用于译文：`max_lines` = 译文最多显示的视觉行数（自动换行也计入，假名附在
 同一行内不另计），超出时从最旧的行开始丢，始终保留最新内容。原文小字由独立的
 「显示原文」开关控制，最多占 1 行、不计入 `max_lines`。
+
+排版：外翻中（kind="sub"）一句一行，每句从新行起排、长句在框宽内自动换行；
+中翻外（kind="voice"）多句接成连续一段铺满框宽（句间「。」+两空格）。
 """
 from PySide6.QtCore import (
     Property, QAbstractAnimation, QEasingCurve, QPropertyAnimation, Qt, QRectF, Signal,
@@ -303,7 +306,7 @@ class SubtitleOverlay(QWidget):
 
     @classmethod
     def _flow_text(cls, parts):
-        """把多句字幕接成一段连续文字（在预定的框宽里自动换行铺满整行）：
+        """把多句字幕接成一段连续文字（中翻外译文用；外翻中是一句一行）：
         句子之间用两个空格稍微隔开；前句没有句末标点时补「。」（句末逗号改「。」）。"""
         text = ""
         for p in parts:
@@ -365,22 +368,28 @@ class SubtitleOverlay(QWidget):
         src_blocks = [(k, t, live) for k, t, live in blocks
                       if k in ("src", "src_plain", "vsrc")]
 
-        # 1) 译文拼成一段连续文字，在预定框宽里自动换行铺满整行；
-        #    句子之间用空格/句号隔开；超过上限时丢掉最旧的行，保留最新 / 正在增长的部分
+        # 1) 译文行：外翻中一句一行（每句独立起行，长句在框宽内自动换行）；
+        #    中翻外仍把多句接成一段连续排版铺满。超过上限时丢掉最旧的行，保留最新 / 正在增长的部分
         dst_rows = []
         if dst_blocks:
             dst_kind = dst_blocks[0][0]
-            joined = self._flow_text([t for _k, t, _live in dst_blocks])
-            tail_live = bool(dst_blocks[-1][2])
-            if dst_kind == "vdst_ruby":
-                rlines, _h = self._ruby_lines(joined, inner_w, f_dst, f_ruby_dst)
-                for ln in rlines:
-                    if ln:
-                        dst_rows.append({"kind": "vdst_ruby", "line": ln, "live": tail_live})
+            if dst_kind == "dst":
+                for _k, t, live in dst_blocks:
+                    for ln in _wrap_plain(t, f_dst, inner_w):
+                        if ln:
+                            dst_rows.append({"kind": dst_kind, "text": ln, "live": live})
             else:
-                for ln in _wrap_plain(joined, f_dst, inner_w):
-                    if ln:
-                        dst_rows.append({"kind": dst_kind, "text": ln, "live": tail_live})
+                joined = self._flow_text([t for _k, t, _live in dst_blocks])
+                tail_live = bool(dst_blocks[-1][2])
+                if dst_kind == "vdst_ruby":
+                    rlines, _h = self._ruby_lines(joined, inner_w, f_dst, f_ruby_dst)
+                    for ln in rlines:
+                        if ln:
+                            dst_rows.append({"kind": "vdst_ruby", "line": ln, "live": tail_live})
+                else:
+                    for ln in _wrap_plain(joined, f_dst, inner_w):
+                        if ln:
+                            dst_rows.append({"kind": dst_kind, "text": ln, "live": tail_live})
 
         # 2) 原文小字由「显示原文」开关单独控制，最多 1 行，不占译文行数额度
         src_kind, src_text, src_live = (src_blocks[-1] if src_blocks else (None, "", False))
