@@ -1,15 +1,15 @@
 # KOEVRA 交接文档（Handoff）
 
-> 最后更新：2026-12-27 15:31 · 当前版本 **v1.2.0** · 项目目录 `C:/Users/r6952/Desktop/Project/valo-translator` · 功能最新提交 `8e5e9c8`（文档更新见 git log）
+> 最后更新：2026-12-28 17:40 · 当前版本 **v1.2.0** · 项目目录 `C:/Users/r6952/Desktop/Project/valo-translator` · 功能最新提交 `8e5e9c8`（文档更新见 git log；已打 tag `v1.2.0` 并发布 GitHub Release）
 
 ---
 
-## 0. 当前交接摘要（2026-12-27 15:31 更新）
+## 0. 当前交接摘要（2026-12-28 17:40 更新）
 
 **最新交付与仓库状态**
-- 安装包：`installer\output\KOEVRA-1.2.0-Setup.exe`，**97,851,542 字节**，SHA-256 `940cdba1fcf6f64bc8431dcceb81f791e9cfbdaf35380b98ae9f5a844f1b561d`，2026-12-26 17:03 构建；打包版 `--selftest` 通过（`ok:true`、`chat_ocr_card:true`）。**注意：此安装包尚未包含 12-26 夜间的聊天 OCR 解析/重试修复（`79252ef`）与 12-27 的外翻中字幕改回一句一行（`8e5e9c8`），均为仅源码改动；需要时按第 3 节重打（前台跑完并核对大小）。**
+- 安装包：`installer\output\KOEVRA-1.2.0-Setup.exe`，**97,852,801 字节**（93.3 MB），SHA-256 `4d320574e5abcbe95ae031fe727d2a9b58006ef7c7f39a1361313419ea620c0f`，2026-12-28 17:39 构建（PyInstaller 63s + ISCC 78s，日志 `Successful compile`，Inno 数据段距文件尾约 1.26 MB 完整）；已包含聊天 OCR 解析/重试修复（`79252ef`）与外翻中字幕一句一行（`8e5e9c8`）。打包版 `--selftest` 通过（`ok:true`、`frozen:true`、`chat_ocr_card:true`、`overlay_size:[594,105]`）。已上传为 GitHub Release `v1.2.0` 资产（tag `v1.2.0`，https://github.com/White-REN/koevra/releases/tag/v1.2.0 ）。
 - 功能最新提交 `8e5e9c8`（本文档更新提交见 `git log`）。最近提交链：`9678605`（文档）→ `79252ef`（聊天 OCR 兼容顶层数组 + invalid 同模型重试 1 次）→ `8c332e1`（文档）→ `43c6b7b`（移除聊天框框选热键）→ `8132255`（聊天框设置移 02 页 + 系统/广播过滤）→ `4d695a6`（聊天区镜像可见消息）→ `f6c8a5d`（悬浮窗上下分区）→ `db627b3`（聊天框 OCR）→ `4bdc6c9`（字幕连续排版铺满固定框）。
-- 打包环境注意：23:05 仍观察到两个残留的 `KOEVRA-1.2.0-Setup.exe` / `.tmp` 进程占用 `installer\output` 输出文件（用户安装窗口/残留，不要随意结束）；若 ISCC 报文件占用，等用户关闭或用 `/O<dir>` `/F<filename>` 输出新文件并告知新路径。当前 `installer\output` 只有最新 17:03 安装包。
+- 打包环境注意：12-26 夜间曾有两个残留的 `KOEVRA-1.2.0-Setup.exe` / `.tmp` 进程占用 `installer\output` 输出文件（用户安装窗口/残留，不要随意结束）；12-28 17:38 重打前已确认无 KOEVRA / ISCC / Setup 残留进程，直接覆盖成功。若 ISCC 报文件占用，等用户关闭或用 `/O<dir>` `/F<filename>` 输出新文件并告知新路径。当前 `installer\output` 只有 12-28 17:39 重打的安装包。
 
 **当前外翻中（字幕）关键行为**
 - 整句重译模型链：`gemini-3.1-flash-lite`（thinkingBudget 0）→ `3.5-flash-lite`（thinkingLevel MINIMAL）→ `3.1-flash-lite-preview` → `3-flash-preview`；原文用 `<原文>...</原文>` 包裹并明确只翻译不回应；`sanitize_translation()` 清标签/引号/代码块/多行解释、拒绝助手口吻与假名/韩文残留（invalid 只本轮跳过不冷却）；提示词强调字面翻译、不脑补游戏信息。
@@ -60,7 +60,7 @@ C:\Users\r6952\AppData\Local\Programs\Python\Python313\python.exe app.py
 ```
 
 - 源码版配置：项目目录 `config.json`；日志：项目目录 `valo.log`
-- 安装版：`installer\output\KOEVRA-1.2.0-Setup.exe`（93.3 MB，97,851,542 字节，SHA-256 `940cdba1…4f1b561d`）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
+- 安装版：`installer\output\KOEVRA-1.2.0-Setup.exe`（93.3 MB，97,852,801 字节，SHA-256 `4d320574…ea620c0f`；GitHub Release `v1.2.0` 同资产）→ 装到 `%LOCALAPPDATA%\Programs\KOEVRA`；配置/日志在 **`%LOCALAPPDATA%\KOEVRA\`**（与源码版分开，覆盖安装不丢配置）
 - 隐藏自检：`KOEVRA.exe --selftest` → 写 `<数据目录>\selftest.json`（窗口标题、数据目录、场景项、音频设备数、假名注音、overlay 尺寸）
 
 ## 3. 打包
@@ -72,11 +72,11 @@ python build.py --app-only   # 只出 dist/KOEVRA
 
 需要：`pyinstaller`（已装）、Inno Setup 6（`%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`）。
 
-**改版本号要同步 4 处**：`build.py` 的 `APP_VERSION`、`installer/valo_translator.iss` 的 `AppVersion`、`main_window.py` 侧栏 `vX.Y.Z · GEMINI LIVE`、README 安装包文件名。（1.0.0 已解冻；1.1.0 为首个 GitHub Release；当前版本 1.2.0。）
+**改版本号要同步 4 处**：`build.py` 的 `APP_VERSION`、`installer/valo_translator.iss` 的 `AppVersion`、`main_window.py` 侧栏 `vX.Y.Z · GEMINI LIVE`、README 安装包文件名。（1.0.0 已解冻；1.1.0 首个 GitHub Release；当前版本 1.2.0，2026-12-28 已发布 Release `v1.2.0`。）
 
 **打包踩过的坑（务必注意）**：
 
-1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 3–4 分钟，PyInstaller ~2min + ISCC ~72s），并核对最终文件大小（1.2.0 = 97,851,542 字节，2026-12-26 17:03 重打，含 无热键按钮框选聊天框（02 页）+ 系统广播过滤 + 悬浮窗上下分区（上语音/下聊天分区分开不混排）+ 聊天框识别（变化检测/视觉 OCR 翻译/共享配额）+ 字幕连续排版铺满固定框/句间空格句号（注：该包为旧行为，外翻中当时是连续排版；12-27 源码已把外翻中改回一句一行）+ Raw Input 触发键 + 字幕行数只限译文/原文独立开关 + 外翻中整句重译层及输出清洗/不串句 + Gemini 连接显式代理 + 中翻外术语特化（外翻中干净输入）+ 字幕记录渲染优化/原文定稿校正 + 按住说话流式转写（gemini-transcribe-live-1 常驻）+ 离线兜底 + keep-alive 连接池 + 对冲翻译 + 扩展识别词表 + 切页截图动画；SHA-256 `940cdba1…4f1b561d`）和日志里的 `Successful compile`。若旧 Setup 进程占用输出文件，ISCC 的 `/O`/`/F` 可输出新文件名。
+1. **不要用后台任务跑 `build.py`**：会话压缩/中断会杀掉 ISCC，留下**截断的安装包**（用户端报 “The setup files are corrupted”）。要前台跑完（约 2–4 分钟，PyInstaller ~1min + ISCC ~78s），并核对最终文件大小（1.2.0 = 97,852,801 字节，2026-12-28 17:39 重打，含 聊天框识别（无热键按钮框选 02 页 + 变化检测 + 视觉 OCR/翻译 + 共享配额 + 系统/广播过滤 + 顶层数组解析/同模型重试）+ 悬浮窗上下分区（上语音/下聊天）+ 外翻中一句一行（中翻外连续排版）+ 固定预设框宽 + 无热键框选 + Raw Input 触发键 + 字幕行数只限译文/原文独立开关 + 外翻中整句重译层及输出清洗/不串句 + Gemini 连接显式代理 + 中翻外术语特化（外翻中干净输入）+ 字幕记录渲染优化/原文定稿校正 + 按住说话流式转写（gemini-transcribe-live-1 常驻）+ 离线兜底 + keep-alive 连接池 + 对冲翻译 + 扩展识别词表 + 切页截图动画；SHA-256 `4d320574…ea620c0f`）和日志里的 `Successful compile`。若旧 Setup 进程占用输出文件，ISCC 的 `/O`/`/F` 可输出新文件名。
 2. 校验安装包完整性：文件末尾附近应能找到 `Inno Setup Setup Data` 标识（`data.rfind(...)` 在 size-1.5MB 左右，> 0 即完整）。
 3. 沙箱**禁止**运行安装包做静默安装测试（`/VERYSILENT` 会被安全策略拦截），只能靠 ISCC 成功 + 结构检查 + 打包版 `--selftest`；最终“双击下一步装完启动”需要用户确认。
 4. `build.py` 清理 `build/` 和 `dist/KOEVRA`，不会自动删旧安装包——打完手动删上一版 `installer/output/KOEVRA-*.exe`。

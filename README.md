@@ -48,7 +48,7 @@
 
 ## 安装与打包
 
-**直接安装**：运行 `installer/output/KOEVRA-1.2.0-Setup.exe`（约 93.2 MB）
+**直接安装**：运行 `installer/output/KOEVRA-1.2.0-Setup.exe`（约 93.3 MB），或从 [GitHub Releases](https://github.com/White-REN/koevra/releases/latest) 下载 `KOEVRA-1.2.0-Setup.exe`（SHA-256 `4d320574e5abcbe95ae031fe727d2a9b58006ef7c7f39a1361313419ea620c0f`）
 
 - 默认装到 `%LOCALAPPDATA%\Programs\KOEVRA`，全程不需要管理员权限；会建开始菜单快捷方式，桌面图标可选
 - 安装后首次运行，在「设置」里粘贴 API Key 并保存即可；以后升级直接覆盖安装，配置不丢
