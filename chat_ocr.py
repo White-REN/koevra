@@ -64,16 +64,18 @@ CHAT_MODELS = [
 
 CHAT_PROMPT = (
     "图中是一块游戏内聊天框截图。请完成：\n"
-    "1. 只提取玩家之间的聊天消息（[队伍]/[全体]/[Team]/[All]/[チーム]/[全体] 或带玩家名的聊天行），"
-    "忽略输入框、光标、滚动条和装饰线；保留频道前缀和玩家名。\n"
-    "2. 直接忽略系统消息与广播，不要输出："
+    "1. 只提取玩家之间的聊天消息（[队伍]/[全体]/[Team]/[All]/[チーム] 等频道行），"
+    "忽略输入框、光标、滚动条、装饰线和玩家头像/图标。\n"
+    "2. 只保留频道前缀和消息正文，不要输出玩家昵称/ID/括号特工名；"
+    "频道统一写成 [队伍] 或 [全体]。例如“[队伍] 123: 下包了”只输出“[队伍] 下包了”。\n"
+    "3. 直接忽略系统消息与广播，不要输出："
     "(システム)/(系统)/(ブロードキャスト)/(广播)/(播报)/(System)/(Broadcast) 开头的行，"
     "以及“が敵を発見 / 発見 / 发现了敌人 / 发现敌人 / 投降 / 投票 / 连接 / 退出 / 回合开始”等自动报点、系统提示。\n"
-    "3. 把每条玩家消息翻译成自然、口语化的简体中文；游戏报点用国服常用说法"
+    "4. 把每条玩家消息正文翻译成自然、口语化的简体中文；游戏报点用国服常用说法"
     "（A点/B点/C点/A大道/B主道/中路/天堂/爆能器/下包/拆包/转点/闪光/掩护等），"
     "数字、人数、位置必须准确，人名/特工名/枪名用国服常用译名。\n"
-    "4. 只输出 JSON（不要解释、不要 markdown 代码块）："
-    '{"messages":[{"src":"原文（含前缀）","dst":"简体中文译文（含前缀）"}]}。'
+    "5. 只输出 JSON（不要解释、不要 markdown 代码块）："
+    '{"messages":[{"src":"[频道] 原文消息","dst":"[频道] 简体中文译文"}]}。'
     "听不清或不是玩家聊天消息的内容不要输出；没有玩家消息时 messages 为空数组。"
 )
 
@@ -96,6 +98,34 @@ _SYS_TEXT_RE = re.compile(
     r"重新连接|投票开始|发起投降|投降投票|"
     r"已?发现了?\s*(?:一名|多名|多个|\d+\s*名)?敌人")
 _SYS_DST_RE = re.compile(r"^\s*[\(\[（【]?\s*(?:系统|系統|广播|播报|轉播|转播)\s*[\)\]）】]?\s*[:：]?")
+
+# 频道前缀（统一成 [队伍] / [全体]）+ 发送者昵称剥离：昵称字号很小、容易被 OCR 误读，而且对字幕没有意义
+_CHANNEL_RE = re.compile(
+    r"^\s*[\(\[（【]\s*(队伍|隊伍|チーム|Team|TEAM|team|全体|全體|All|ALL|all|所有人)\s*[\)\]）】]\s*")
+_CHANNEL_MAP = {
+    "隊伍": "队伍", "チーム": "队伍", "Team": "队伍", "TEAM": "队伍", "team": "队伍",
+    "全體": "全体", "All": "全体", "ALL": "全体", "all": "全体", "所有人": "全体",
+}
+_SENDER_COLON_RE = re.compile(r"^([^:：\n]{1,24}?)\s*[:：]\s*(.+)$")
+_SENDER_OK_RE = re.compile(r"^[A-Za-z0-9_\-\.\(\)（）\[\] ]{1,20}$")
+
+
+def _clean_chat_line(text):
+    """把模型读到的消息统一成 `[队伍]/[全体] 正文`，去掉易误识的发送者昵称。"""
+    t = " ".join(str(text or "").split())
+    if not t:
+        return ""
+    m = _CHANNEL_RE.match(t)
+    if not m:
+        return t
+    ch = _CHANNEL_MAP.get(m.group(1), m.group(1))
+    rest = t[m.end():].strip()
+    sm = _SENDER_COLON_RE.match(rest)
+    if sm:
+        name, body = sm.group(1).strip(), sm.group(2).strip()
+        if name and body and _SENDER_OK_RE.match(name) and any(c.isalnum() for c in name):
+            rest = body
+    return f"[{ch}] {rest}".strip()
 
 
 def _is_system_or_broadcast(src, dst):
@@ -230,6 +260,10 @@ def _parse_messages(raw_text):
             if len(dst) >= 2 and dst.startswith(a) and dst.endswith(b):
                 dst = dst[1:-1].strip()
                 break
+        src = _clean_chat_line(src)
+        dst = _clean_chat_line(dst)
+        if not src or not dst or _is_system_or_broadcast(src, dst):
+            continue
         key = " ".join(src.split())
         if key in seen:
             continue

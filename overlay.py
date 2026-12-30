@@ -304,6 +304,41 @@ class SubtitleOverlay(QWidget):
     _END_PUNCT = set("。！？!?…～~.」』）)】\"'")
     _SOFT_PUNCT = set("、，,;；:：")
 
+    _SENT_END = set("。！？!?…～~")
+    _SENT_CLOSE = set("」』）)】\"'”’")
+
+    @classmethod
+    def _split_sentences(cls, text):
+        """把一段译文按句末标点拆成句子（外翻中一句一行：即使同一条里有多句也各占一行）。"""
+        out = []
+        for para in str(text or "").split("\n"):
+            para = para.strip()
+            if not para:
+                continue
+            buf = []
+            i = 0
+            n = len(para)
+            while i < n:
+                ch = para[i]
+                buf.append(ch)
+                i += 1
+                end = ch in cls._SENT_END
+                if not end and ch == "." and i < n and (para[i].isspace() or para[i].isupper() or (
+                        "\u4e00" <= para[i] <= "\u9fff")):
+                    end = True
+                if end:
+                    while i < n and (para[i] in cls._SENT_END or para[i] in cls._SENT_CLOSE):
+                        buf.append(para[i])
+                        i += 1
+                    s = "".join(buf).strip()
+                    if s:
+                        out.append(s)
+                    buf = []
+            s = "".join(buf).strip()
+            if s:
+                out.append(s)
+        return out
+
     @classmethod
     def _flow_text(cls, parts):
         """把多句字幕接成一段连续文字（中翻外译文用；外翻中是一句一行）：
@@ -368,16 +403,17 @@ class SubtitleOverlay(QWidget):
         src_blocks = [(k, t, live) for k, t, live in blocks
                       if k in ("src", "src_plain", "vsrc")]
 
-        # 1) 译文行：外翻中一句一行（每句独立起行，长句在框宽内自动换行）；
+        # 1) 译文行：外翻中一句一行（同一段里有多句也按句末标点拆开，长句在框宽内自动换行）；
         #    中翻外仍把多句接成一段连续排版铺满。超过上限时丢掉最旧的行，保留最新 / 正在增长的部分
         dst_rows = []
         if dst_blocks:
             dst_kind = dst_blocks[0][0]
             if dst_kind == "dst":
                 for _k, t, live in dst_blocks:
-                    for ln in _wrap_plain(t, f_dst, inner_w):
-                        if ln:
-                            dst_rows.append({"kind": dst_kind, "text": ln, "live": live})
+                    for sent in self._split_sentences(t):
+                        for ln in _wrap_plain(sent, f_dst, inner_w):
+                            if ln:
+                                dst_rows.append({"kind": dst_kind, "text": ln, "live": live})
             else:
                 joined = self._flow_text([t for _k, t, _live in dst_blocks])
                 tail_live = bool(dst_blocks[-1][2])
