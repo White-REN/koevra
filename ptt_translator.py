@@ -19,6 +19,7 @@ import io
 import json
 import logging
 import queue
+import select
 import threading
 import time
 import wave
@@ -56,11 +57,12 @@ class HttpPool:
     """
 
     MAX_IDLE = 4
+    MAX_IDLE_AGE = 30.0          # 空闲超过 30 秒的连接不再复用（避免代理静默断开后白等超时）
 
     def __init__(self, host=API_HOST):
         self.host = host
         self._lock = threading.Lock()
-        self._idle = []          # [(proxy, conn), ...]
+        self._idle = []          # [(proxy, conn, last_used_ts), ...]
         self._last_proxy_cfg = ""
 
     # ---------- 连接管理 ----------
@@ -79,17 +81,41 @@ class HttpPool:
             conn = http.client.HTTPSConnection(self.host, 443, timeout=timeout)
         return conn
 
+    @staticmethod
+    def _is_stale(conn, ts):
+        """空闲连接是否已失效：空闲太久、socket 已断，或出现可读事件（EOF/异常/残留）。"""
+        if time.time() - ts > HttpPool.MAX_IDLE_AGE:
+            return True
+        sock = getattr(conn, "sock", None)
+        if sock is None:
+            return True
+        try:
+            r, _, _ = select.select([sock], [], [], 0)
+            return bool(r)
+        except Exception:  # noqa: BLE001
+            return True
+
     def _take(self, proxy):
+        stale = []
+        picked = None
         with self._lock:
-            for i, (p, conn) in enumerate(self._idle):
-                if p == proxy:
-                    return self._idle.pop(i)[1]
-        return None
+            keep = []
+            for p, conn, ts in self._idle:
+                if p == proxy and picked is None and not self._is_stale(conn, ts):
+                    picked = conn
+                elif self._is_stale(conn, ts):
+                    stale.append(conn)
+                else:
+                    keep.append((p, conn, ts))
+            self._idle = keep
+        for conn in stale:
+            self._close(conn)
+        return picked
 
     def _put(self, proxy, conn):
         with self._lock:
             if len(self._idle) < self.MAX_IDLE:
-                self._idle.append((proxy, conn))
+                self._idle.append((proxy, conn, time.time()))
                 return True
         return False
 
@@ -104,7 +130,7 @@ class HttpPool:
         """代理切换/网络恢复后清掉旧连接。"""
         with self._lock:
             idle, self._idle = self._idle, []
-        for _p, conn in idle:
+        for _p, conn, _ts in idle:
             self._close(conn)
 
     def warm(self, proxy_cfg="", timeout=4.0):
@@ -130,13 +156,19 @@ class HttpPool:
             return False
 
     # ---------- 请求 ----------
-    def post_json(self, path, body, proxy_cfg="", timeout=6.0):
-        """POST JSON，返回 (payload_dict | None, err)。复用同代理的空闲长连接。"""
+    def post_json(self, path, body, proxy_cfg="", timeout=6.0, retries=1):
+        """POST JSON，返回 (payload_dict | None, err)。复用同代理的空闲长连接。
+
+        retries=1 时：复用的旧连接失效会换新连接立刻重试一次；新建连接超时不重试
+        （把等待上限控制在单个 timeout 内，由调用方对冲/降级），其它连接错误会
+        重新探测代理后再试一次。
+        """
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
         proxy = netproxy.resolve_proxy(proxy_cfg) or ""
         last_err = ""
-        for attempt in range(2):
+        total = 1 + max(0, int(retries))
+        for attempt in range(total):
             conn = self._take(proxy)
             reused = conn is not None
             if conn is None:
@@ -144,15 +176,17 @@ class HttpPool:
                     conn = self._new_conn(proxy, timeout)
                 except Exception as e:  # noqa: BLE001
                     last_err = f"{type(e).__name__}: {e}"
-                    if attempt == 0:
+                    if attempt + 1 < total:
                         netproxy.invalidate(proxy_cfg)
                         proxy = netproxy.resolve_proxy(proxy_cfg) or ""
                         continue
                     break
             try:
-                conn.timeout = timeout
+                # 复用的旧连接可能已被代理静默断开：给它更短的等待，超时后立刻换新连接重试
+                tmo = timeout if not reused else min(float(timeout), 1.5)
+                conn.timeout = tmo
                 if conn.sock is not None:
-                    conn.sock.settimeout(timeout)
+                    conn.sock.settimeout(tmo)
                 conn.request("POST", path, body=data, headers=headers)
                 resp = conn.getresponse()
                 raw = resp.read()
@@ -175,14 +209,17 @@ class HttpPool:
             except Exception as e:  # noqa: BLE001
                 self._close(conn)
                 last_err = f"{type(e).__name__}: {e}"
-                if attempt == 0:
-                    # 复用的旧连接可能已被服务端/代理关闭：换新连接立刻重试一次；
-                    # 新连接也失败则视为代理失效，重新探测后再试一次
-                    if not reused:
-                        netproxy.invalidate(proxy_cfg)
-                        proxy = netproxy.resolve_proxy(proxy_cfg) or ""
+                if attempt + 1 >= total:
+                    break
+                if reused:
+                    # 复用的旧连接可能已被服务端/代理关闭：换新连接立刻重试一次
                     continue
-                break
+                if isinstance(e, TimeoutError):
+                    # 新建连接也超时：不再重试，避免把等待时间翻倍
+                    break
+                netproxy.invalidate(proxy_cfg)
+                proxy = netproxy.resolve_proxy(proxy_cfg) or ""
+                continue
         return None, last_err or "request failed"
 
 # 全局连接池：中翻外所有 PTT 任务共享；语音方向启动时 warm 一次

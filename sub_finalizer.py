@@ -7,8 +7,13 @@
 3. 文本模型（默认 gemini-3.1-flash-lite，失败按顺序降级轮换）：拿完整原文句整句重译，
    结果回来后替换那一句的实时译文。
 
-限额保护：整句层全局限流（默认 60 秒内最多 12 次请求）；单个模型 429/503/超时/出错
-就冷却 60 秒并切到链上的下一个模型；全部不可用时回调失败，界面保留实时译文。
+速度与稳定性：
+- 所有文本模型请求复用 ptt_translator.HTTP_POOL 的经代理长连接（keep-alive，空闲连接自动
+  丢弃/换新），不再每句重建 TLS；转写 VAD 静音判定 350ms（原来 500ms）。
+- 单请求超时 3.5s、单句总 deadline 6.5s；主模型 1.5s 未返回就并行请求下一个模型（对冲），
+  谁先返回有效译文用谁；2 个 worker 并发处理，避免慢请求堵住后面几句。
+- 单个模型 429/4xx/5xx 冷却 60 秒，超时/网络错误冷却 20 秒；全部不可用时回调失败，
+  界面保留实时译文。
 """
 import asyncio
 import base64
@@ -19,13 +24,12 @@ import queue
 import re
 import threading
 import time
-import urllib.error
-import urllib.request
 
 import websockets
 
 import model_quota
 import netproxy
+from ptt_translator import HTTP_POOL
 
 log = logging.getLogger("valo")
 
@@ -224,7 +228,7 @@ class TranscribeLiveClient(threading.Thread):
             # 外翻中转写只带基础报点词，不注入术语特化表（保持模型输入干净）
             "inputAudioTranscription": {"customVocabulary": list(BASE_ASR_VOCAB)},
             "realtimeInputConfig": {"automaticActivityDetection": {
-                "silenceDurationMs": 500,
+                "silenceDurationMs": 350,
                 "prefixPaddingMs": 100,
                 "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
                 "endOfSpeechSensitivity": "END_SENSITIVITY_HIGH",
@@ -328,17 +332,27 @@ class TranscribeLiveClient(threading.Thread):
 
 
 class SentenceFinalizer(threading.Thread):
-    """整句重译工作线程：限流 + 模型链降级/冷却 + 失败回调。"""
+    """整句重译调度线程 + 2 个并发工作线程（限流 / 模型链对冲降级 / 失败回调）。
+
+    速度要点：
+    - 所有模型请求复用 ptt_translator.HTTP_POOL 的经代理长连接，省掉每句 TLS 握手；
+    - 单请求超时 3.5s、单句总 deadline 6.5s，避免一句卡住拖住整队；
+    - 主模型 1.5s 仍未返回就并行发下一个模型（对冲，谁先返回有效译文用谁）；
+    - 2 个 worker 并发处理，连续报点时短句不必排在一个慢请求后面。
+    """
 
     RATE_MAX = 12
     RATE_WINDOW = 60.0
     COOLDOWN = 60.0            # 限额/服务错误冷却
     NET_COOLDOWN = 20.0        # 网络超时等临时错误冷却（更短，好尽快回主模型）
-    JOB_DEADLINE = 12.0
+    JOB_DEADLINE = 6.5
+    HEDGE_DELAY = 1.5
+    WORKERS = 2
+    REQ_TIMEOUT = 3.5
 
     def __init__(self, api_key, system_prompt, on_result, models=None,
-                 rate_max=RATE_MAX, rate_window=RATE_WINDOW, cooldown=COOLDOWN, timeout=6.0,
-                 proxy=""):
+                 rate_max=RATE_MAX, rate_window=RATE_WINDOW, cooldown=COOLDOWN, timeout=REQ_TIMEOUT,
+                 proxy="", job_deadline=JOB_DEADLINE, hedge_delay=HEDGE_DELAY, workers=WORKERS):
         super().__init__(daemon=True, name="koevra-finalizer")
         self.api_key = (api_key or "").strip()
         self.proxy_cfg = proxy or ""
@@ -349,18 +363,24 @@ class SentenceFinalizer(threading.Thread):
         self.rate_window = float(rate_window)
         self.cooldown = float(cooldown)
         self.timeout = float(timeout)
+        self.job_deadline = max(1.0, float(job_deadline))
+        self.hedge_delay = max(0.05, float(hedge_delay))
+        self.workers = max(1, int(workers))
         self._q = queue.Queue(maxsize=24)
         self._stop_evt = threading.Event()
         self._recent = collections.deque()
+        self._rate_lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._cooldown_until = {}
         self._active = 0
 
     def stop(self):
         self._stop_evt.set()
-        try:
-            self._q.put_nowait(None)
-        except queue.Full:
-            pass
+        for _ in range(self.workers):
+            try:
+                self._q.put_nowait(None)
+            except queue.Full:
+                break
 
     def submit(self, seq, text):
         text = (text or "").strip()
@@ -379,24 +399,41 @@ class SentenceFinalizer(threading.Thread):
         except Exception:
             pass
 
-    def _rate_wait(self):
-        now = time.time()
-        while self._recent and now - self._recent[0] >= self.rate_window:
-            self._recent.popleft()
-        if len(self._recent) < self.rate_max:
-            return 0.0
-        return max(0.0, self._recent[0] + self.rate_window - now)
+    def _reserve_slot(self, seq):
+        """全局限流（默认 12 次/60s）：占到位置返回 True；需等待 >2.5s 则直接回退。"""
+        while not self._stop_evt.is_set():
+            with self._rate_lock:
+                now = time.time()
+                while self._recent and now - self._recent[0] >= self.rate_window:
+                    self._recent.popleft()
+                if len(self._recent) < self.rate_max:
+                    self._recent.append(now)
+                    return True
+                wait = max(0.0, self._recent[0] + self.rate_window - now)
+                if wait > 2.5:
+                    log.info("finalizer rate limited, fallback seq=%s (wait %.1fs)", seq, wait)
+                    return False
+            if self._stop_evt.wait(min(max(wait, 0.02), 0.25)):
+                return False
+        return False
 
     def _pick_model(self, exclude=None):
-        """按优先级选第一个没在冷却、且本轮没被判无效的模型（主模型冷却结束会重新优先）。"""
+        """按优先级选第一个没在冷却、且本轮未尝试/无效的模型（主模型冷却结束会重新优先）。"""
         now = time.time()
         skip = exclude or ()
-        for i, spec in enumerate(self.models):
-            if spec["name"] in skip:
-                continue
-            if self._cooldown_until.get(spec["name"], 0.0) <= now:
-                return i, spec
+        with self._state_lock:
+            for i, spec in enumerate(self.models):
+                if spec["name"] in skip:
+                    continue
+                if self._cooldown_until.get(spec["name"], 0.0) <= now:
+                    return i, spec
         return -1, None
+
+    def _set_cooldown(self, name, seconds):
+        until = time.time() + max(0.0, float(seconds))
+        with self._state_lock:
+            if until > self._cooldown_until.get(name, 0.0):
+                self._cooldown_until[name] = until
 
     def _build_body(self, spec, text):
         gc = {"temperature": 0.2, "maxOutputTokens": 512}
@@ -415,22 +452,26 @@ class SentenceFinalizer(threading.Thread):
         }
 
     def _call_model(self, spec, text):
-        """返回 (译文或 None, 错误描述)。"""
-        url = HTTP_URL.format(model=spec["name"], key=self.api_key)
-        data = json.dumps(self._build_body(spec, text), ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(url, data=data, method="POST",
-                                     headers={"Content-Type": "application/json"})
-        # 显式走选中的代理（或直连），不受加速器改写默认路由 / 系统代理开关影响
-        proxy = netproxy.resolve_proxy(self.proxy_cfg)
-        try:
-            if proxy:
-                opener = urllib.request.build_opener(
-                    urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        """返回 (译文或 None, 错误描述)。走共享 HTTP_POOL 长连接，不新建 TLS。"""
+        name = spec["name"]
+        path = f"/v1beta/models/{name}:generateContent?key={self.api_key}"
+        body = self._build_body(spec, text)
+        payload, err = HTTP_POOL.post_json(
+            path, body, proxy_cfg=self.proxy_cfg, timeout=self.timeout, retries=1)
+        if payload is None:
+            if err.startswith("HTTP "):
+                try:
+                    code = int(err.split()[1])
+                except (IndexError, ValueError):
+                    code = 0
+                if code == 429:
+                    model_quota.mark_rate_limited(name, 60)
+                elif code >= 500:
+                    model_quota.mark_rate_limited(name, 15)
             else:
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            with opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read()
-            payload = json.loads(raw.decode("utf-8"))
+                netproxy.invalidate(self.proxy_cfg)
+            return None, err
+        try:
             cands = payload.get("candidates") or []
             if not cands:
                 return None, "no candidates: " + json.dumps(payload, ensure_ascii=False)[:160]
@@ -443,54 +484,89 @@ class SentenceFinalizer(threading.Thread):
             if not clean:
                 return None, "invalid output: " + out.replace("\n", " ")[:100]
             return clean, ""
-        except urllib.error.HTTPError as e:
-            if e.code == 429:
-                model_quota.mark_rate_limited(spec["name"], 60)
-            elif e.code >= 500:
-                model_quota.mark_rate_limited(spec["name"], 15)
-            body = ""
-            try:
-                body = e.read().decode("utf-8", "replace")[:200].replace("\n", " ")
-            except Exception:
-                pass
-            return None, f"HTTP {e.code} {body}"
         except Exception as e:  # noqa: BLE001
-            netproxy.invalidate(self.proxy_cfg)
-            return None, f"{type(e).__name__}: {e}"
+            return None, f"parse: {type(e).__name__}: {e}"
 
     def _translate(self, text):
-        deadline = time.time() + self.JOB_DEADLINE
+        """对冲翻译：主模型先发，1.2s 未回则并行下一个模型，谁先返回有效译文用谁。"""
+        deadline = time.monotonic() + self.job_deadline
+        results = queue.Queue()
+        launched = set()
         invalid = set()
-        while time.time() < deadline and not self._stop_evt.is_set():
-            idx, spec = self._pick_model(invalid)
-            if spec is None:
-                return None
-            # 与聊天框识别共用每模型 13 RPM / 480 次每24h 的本地配额；整句重译优先，最多等 1.5s
-            if not model_quota.acquire(spec["name"], timeout=1.5):
-                log.info("finalizer %s local quota busy, skip", spec["name"])
-                invalid.add(spec["name"])
+
+        def launch(spec):
+            name = spec["name"]
+            launched.add(name)
+
+            def work():
+                t0 = time.time()
+                if not model_quota.acquire(name, timeout=1.5):
+                    results.put((name, None, "quota_busy", time.time() - t0))
+                    return
+                out, err = self._call_model(spec, text)
+                results.put((name, out, err, time.time() - t0))
+
+            threading.Thread(target=work, daemon=True, name=f"koevra-fin-{name}").start()
+
+        def next_spec():
+            return self._pick_model(exclude=launched | invalid)[1]
+
+        spec = next_spec()
+        if spec is None:
+            return None
+        launch(spec)
+        pending = 1
+        next_hedge = time.monotonic() + self.hedge_delay
+        while not self._stop_evt.is_set():
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if pending == 0 and next_hedge > deadline:
+                break
+            if pending < 2 and now >= next_hedge:
+                nxt = next_spec()
+                if nxt is not None:
+                    launch(nxt)
+                    pending += 1
+                    next_hedge = time.monotonic() + self.hedge_delay
+                elif pending == 0:
+                    break
+                else:
+                    next_hedge = deadline + 1.0
+            now = time.monotonic()
+            wait = max(0.01, deadline - now)
+            if pending < 2 and next_hedge <= deadline:
+                wait = max(0.01, min(wait, next_hedge - now))
+            wait = min(wait, 0.25)   # 短切片：停止时及时退出，也便于对冲计时
+            try:
+                name, out, err, dt = results.get(timeout=wait)
+            except queue.Empty:
                 continue
-            out, err = self._call_model(spec, text)
+            pending -= 1
             if out:
-                log.info("finalizer ok: model=%s in=%d out=%d",
-                         spec["name"], len(text), len(out))
+                log.info("finalizer ok: model=%s in=%d out=%d dt=%.2fs",
+                         name, len(text), len(out), dt)
                 return out
+            if err == "quota_busy":
+                invalid.add(name)
+                log.info("finalizer %s local quota busy, skip", name)
+                next_hedge = time.monotonic()
+                continue
             if err.startswith("invalid"):
                 # 模型把原文当对话回话/没翻干净：这条模型本轮不再重试，换下一个；不冷却
-                invalid.add(spec["name"])
-                log.warning("finalizer %s invalid (%s)", spec["name"], err[:100])
+                invalid.add(name)
+                log.warning("finalizer %s invalid (%s)", name, err[:100])
+                next_hedge = time.monotonic()
                 continue
             # 429/5xx/4xx 通常是限额或配置问题，冷却久一点；超时/连接错误短冷却
-            if err.startswith("HTTP "):
-                cd = self.cooldown
-            else:
-                cd = min(self.NET_COOLDOWN, self.cooldown)
-            self._cooldown_until[spec["name"]] = time.time() + cd
+            cd = self.cooldown if err.startswith("HTTP ") else min(self.NET_COOLDOWN, self.cooldown)
+            self._set_cooldown(name, cd)
             log.warning("finalizer %s failed (%s), cooldown %.0fs",
-                        spec["name"], err[:160], cd)
+                        name, err[:160], cd)
+            next_hedge = time.monotonic()
         return None
 
-    def run(self):
+    def _worker_loop(self):
         while not self._stop_evt.is_set():
             try:
                 item = self._q.get(timeout=0.2)
@@ -498,21 +574,29 @@ class SentenceFinalizer(threading.Thread):
                 continue
             if item is None:
                 break
-            seq, text = item
-            wait = self._rate_wait()
-            if wait > 2.5:
-                log.info("finalizer rate limited, fallback seq=%s (wait %.1fs)", seq, wait)
-                self._report(seq, None, text, False)
-                continue
-            if wait > 0 and self._stop_evt.wait(wait):
-                break
             if self._stop_evt.is_set():
                 break
-            self._recent.append(time.time())
-            out = self._translate(text)
+            seq, text = item
+            if not self._reserve_slot(seq):
+                self._report(seq, None, text, False)
+                continue
+            try:
+                out = self._translate(text)
+            except Exception as e:  # noqa: BLE001
+                log.warning("finalizer job #%s error: %s: %s", seq, type(e).__name__, e)
+                out = None
             if self._stop_evt.is_set():
                 break
             if out:
                 self._report(seq, out, text, True)
             else:
                 self._report(seq, None, text, False)
+
+    def run(self):
+        workers = [threading.Thread(target=self._worker_loop, daemon=True,
+                                    name=f"koevra-finalizer-{i + 1}")
+                   for i in range(self.workers)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
