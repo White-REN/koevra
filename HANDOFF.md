@@ -7,7 +7,7 @@
 ## 0. 当前交接摘要（2026-12-28 17:40 更新）
 
 **最新交付与仓库状态**
-- 安装包：`installer\output\KOEVRA-1.2.0-Setup.exe`，**97,854,265 字节**（93.3 MB），SHA-256 `d5879dbfebcaf917ae91d3af7313e4d026958bb5f87f34d96b51b322c1ad219b`，2026-12-30 21:19 构建（PyInstaller 61s + ISCC 78s，日志 `Successful compile`）；包含聊天 OCR 去昵称/频道归一化与外翻中按句末标点严格一句一行（2026-12-30）。打包版 `--selftest` 通过（`ok:true`、`frozen:true`、`chat_ocr_card:true`、`overlay_size:[594,105]`）。已上传为 GitHub Release `v1.2.0` 资产（tag `v1.2.0`，发布提交 `cd704ef`，https://github.com/White-REN/koevra/releases/tag/v1.2.0 ；公开 API 已核实 latest=v1.2.0、资产 digest `sha256:4d320574…ea620c0f` 与本地一致、下载链接 200）。
+- 安装包：`installer\output\KOEVRA-1.2.0-Setup.exe`，**97,854,265 字节**（93.3 MB），SHA-256 `d5879dbfebcaf917ae91d3af7313e4d026958bb5f87f34d96b51b322c1ad219b`，2026-12-30 21:19 构建（PyInstaller 61s + ISCC 78s，日志 `Successful compile`）；包含聊天 OCR 去昵称/频道归一化与外翻中按句末标点严格一句一行（2026-12-30）。打包版 `--selftest` 通过（`ok:true`、`frozen:true`、`chat_ocr_card:true`、`overlay_size:[594,105]`）。本次 12-30 重建未上传 GitHub Release；Release `v1.2.0` 仍是 12-28 的旧资产（digest `sha256:4d320574…ea620c0f`），分发以本地 `installer\output\KOEVRA-1.2.0-Setup.exe` 为准（如需同步 Release：`gh release upload v1.2.0 installer/output/KOEVRA-1.2.0-Setup.exe --clobber`）。
 - 功能最新提交 `8e5e9c8`（本文档更新提交见 `git log`）。最近提交链：`9678605`（文档）→ `79252ef`（聊天 OCR 兼容顶层数组 + invalid 同模型重试 1 次）→ `8c332e1`（文档）→ `43c6b7b`（移除聊天框框选热键）→ `8132255`（聊天框设置移 02 页 + 系统/广播过滤）→ `4d695a6`（聊天区镜像可见消息）→ `f6c8a5d`（悬浮窗上下分区）→ `db627b3`（聊天框 OCR）→ `4bdc6c9`（字幕连续排版铺满固定框）。
 - 打包环境注意：12-26 夜间曾有两个残留的 `KOEVRA-1.2.0-Setup.exe` / `.tmp` 进程占用 `installer\output` 输出文件（用户安装窗口/残留，不要随意结束）；12-28 17:38 重打前已确认无 KOEVRA / ISCC / Setup 残留进程，直接覆盖成功。若 ISCC 报文件占用，等用户关闭或用 `/O<dir>` `/F<filename>` 输出新文件并告知新路径。当前 `installer\output` 只有 12-28 17:39 重打的安装包。
 
