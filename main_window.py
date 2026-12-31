@@ -2927,6 +2927,25 @@ class MainWindow(QMainWindow):
                 return src
         return self.buf.src_tail()
 
+    def _sub_context_for_next(self):
+        """给整句重译的上一句上下文（只取紧邻且 8 秒内的上一句；已定稿优先，未定稿用预览）。"""
+        if not self._sub_entries:
+            return None
+        prev = self._sub_entries[-1]
+        try:
+            if time.time() - float(prev.get("t0", 0) or 0) > 8.0:
+                return None
+        except (TypeError, ValueError):
+            return None
+        src = (prev.get("src") or "").strip()
+        dst = prev.get("final")
+        if dst is None:
+            dst = prev.get("live") or ""
+        dst = str(dst or "").strip()
+        if not src and not dst:
+            return None
+        return (src[:160], dst[:160])
+
     def _sub_display(self):
         """返回 (已定稿/较早的行列表, 当前临时行)；供 overlay.set_content 使用。"""
         entries = list(self._sub_entries)
@@ -2997,6 +3016,7 @@ class MainWindow(QMainWindow):
             # 同一句被转写模型重复触发（或重复的短报点紧挨着）：短时间内的同文定稿不重复出字幕
             if last.get("src") == text and now - float(last.get("t0", 0)) < 2.5:
                 return
+        context = self._sub_context_for_next()
         pre = self._sub_live_cur.strip()
         self._sub_live_cur = ""
         self._sub_final_seq += 1
@@ -3005,7 +3025,7 @@ class MainWindow(QMainWindow):
         self._sub_entries.append(entry)
         self._prune_sub_entries()
         if self._finalizer is not None:
-            self._finalizer.submit(entry["seq"], text)
+            self._finalizer.submit(entry["seq"], text, context=context)
         else:
             self._sub_fallback_commit(entry)
         self._refresh_overlay()
