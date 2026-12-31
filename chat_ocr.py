@@ -19,11 +19,9 @@ import logging
 import re
 import threading
 import time
-import urllib.error
-import urllib.request
-
 import model_quota
 import netproxy
+from ptt_translator import HTTP_POOL
 
 log = logging.getLogger("valo")
 
@@ -55,11 +53,12 @@ def chat_usage():
             _chat_sent.popleft()
         return (sum(1 for t in _chat_sent if now - t < 60.0), len(_chat_sent))
 
-HTTP_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
+HTTP_PATH = "/v1beta/models/{model}:generateContent?key={key}"
 
 CHAT_MODELS = [
     {"name": "gemini-3.5-flash-lite", "think": {"thinkingLevel": "MINIMAL"}},
     {"name": "gemini-3.1-flash-lite", "think": {"thinkingBudget": 0}},
+    {"name": "gemini-3.1-flash-lite-preview", "think": {"thinkingBudget": 0}},
 ]
 
 CHAT_PROMPT = (
@@ -141,18 +140,9 @@ def _is_system_or_broadcast(src, dst):
 
 
 def _http_post(model, body, api_key, proxy_cfg, timeout=10.0):
-    url = HTTP_URL.format(model=model, key=api_key)
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, method="POST",
-                                 headers={"Content-Type": "application/json"})
-    proxy = netproxy.resolve_proxy(proxy_cfg)
-    if proxy:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    else:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """POST JSON，返回 (payload | None, err)。复用共享 HTTP_POOL 长连接（不每张图重建 TLS）。"""
+    path = HTTP_PATH.format(model=model, key=api_key)
+    return HTTP_POOL.post_json(path, body, proxy_cfg=proxy_cfg, timeout=timeout, retries=1)
 
 
 def _slice_between(text, left, right):
@@ -284,8 +274,9 @@ def _extract_text(payload):
                    if isinstance(p, dict) and not p.get("thought")).strip()
 
 
-def recognize_chat(png_bytes, api_key, proxy_cfg="", timeout=10.0):
-    """返回 (messages 或 None, err)。同一模型返回非法 JSON 时先重试 1 次再回退下一模型。"""
+def recognize_chat(png_bytes, api_key, proxy_cfg="", timeout=12.0):
+    """返回 (messages 或 None, err)。同一模型返回非法 JSON 时先重试 1 次再回退下一模型；
+    整次调用共用 timeout 总时长（默认 12s），单个模型最多等 6.5s，避免一个模型卡住整条链。"""
     key = (api_key or "").strip()
     if not key:
         return None, "no api key"
@@ -295,8 +286,11 @@ def recognize_chat(png_bytes, api_key, proxy_cfg="", timeout=10.0):
         return None, "chat local soft quota reached (8 RPM / 250 per 24h)"
     b64 = base64.b64encode(png_bytes).decode("ascii")
     err = ""
+    deadline = time.monotonic() + max(6.0, float(timeout))
     for spec in CHAT_MODELS:
         name = spec["name"]
+        if deadline - time.monotonic() < 2.0:
+            break
         gc = {"temperature": 0, "maxOutputTokens": 1536, "responseMimeType": "application/json"}
         if spec.get("think"):
             gc["thinkingConfig"] = dict(spec["think"])
@@ -311,42 +305,53 @@ def recognize_chat(png_bytes, api_key, proxy_cfg="", timeout=10.0):
             if not model_quota.acquire(name, timeout=0):
                 err = f"{name}: local quota busy" if attempt == 0 else f"{name}: invalid json (retry skipped: quota busy)"
                 break
+            remain = deadline - time.monotonic()
+            if remain < 1.5:
+                err = f"{name}: deadline exceeded"
+                break
+            req_timeout = min(6.5, max(2.5, remain))
             _chat_record()
-            try:
-                payload = _http_post(name, body, key, proxy_cfg, timeout=timeout)
-                txt = _extract_text(payload)
-                msgs = _parse_messages(txt)
-                if msgs is None:
-                    err = f"{name}: invalid json: {txt[:80]}"
-                    log.warning("chat ocr %s%s", err,
-                                " (retrying same model once)" if attempt == 0 else "")
-                    continue
-                return msgs, ""
-            except urllib.error.HTTPError as e:
-                code = e.code
-                try:
-                    detail = e.read().decode("utf-8", "replace")[:160].replace("\n", " ")
-                except Exception:
-                    detail = ""
-                if code == 429:
-                    model_quota.mark_rate_limited(name, 90 if "day" in detail.lower() else 60)
-                elif code >= 500:
-                    model_quota.mark_rate_limited(name, 20)
-                err = f"{name}: HTTP {code} {detail}"
-                log.warning("chat ocr %s", err)
-                break  # HTTP 错误不重试，直接换下一个模型
-            except Exception as e:  # noqa: BLE001
+            t0 = time.time()
+            payload, perr = _http_post(name, body, key, proxy_cfg, timeout=req_timeout)
+            if payload is None:
+                if perr.startswith("HTTP "):
+                    try:
+                        code = int(perr.split()[1])
+                    except (IndexError, ValueError):
+                        code = 0
+                    detail = perr[5:].strip()[:160]
+                    if code == 429:
+                        model_quota.mark_rate_limited(name, 90 if "day" in detail.lower() else 60)
+                    elif code >= 500:
+                        model_quota.mark_rate_limited(name, 20)
+                    err = f"{name}: {perr[:240]}"
+                    log.warning("chat ocr %s", err)
+                    break   # HTTP 错误不重试，直接换下一个模型
                 netproxy.invalidate(proxy_cfg)
-                err = f"{name}: {type(e).__name__}: {e}"
+                err = f"{name}: {perr}"
                 log.warning("chat ocr %s", err)
                 break
+            try:
+                txt = _extract_text(payload)
+            except Exception as e:  # noqa: BLE001
+                err = f"{name}: {e}"
+                log.warning("chat ocr %s", err[:240])
+                break
+            msgs = _parse_messages(txt)
+            if msgs is None:
+                err = f"{name}: invalid json: {txt[:80]}"
+                log.warning("chat ocr %s%s", err,
+                            " (retrying same model once)" if attempt == 0 else "")
+                continue
+            log.info("chat ocr ok: model=%s %.2fs msgs=%d", name, time.time() - t0, len(msgs))
+            return msgs, ""
     return None, err or "chat ocr unavailable"
 
 
 class ChatOcrThread(threading.Thread):
     """后台线程执行一次聊天框 OCR+翻译，结果通过 on_done(seq, messages, err) 回调。"""
 
-    def __init__(self, seq, png_bytes, api_key, proxy_cfg="", on_done=None, timeout=10.0):
+    def __init__(self, seq, png_bytes, api_key, proxy_cfg="", on_done=None, timeout=12.0):
         super().__init__(daemon=True, name="koevra-chat-ocr")
         self.seq = seq
         self.png = png_bytes

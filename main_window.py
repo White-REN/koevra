@@ -113,6 +113,8 @@ class MainWindow(QMainWindow):
         self._chat_busy = False
         self._chat_seq = 0
         self._chat_baseline = None
+        self._chat_fired_sig = None
+        self._chat_empty_streak = 0
         self._chat_dirty_sig = None
         self._chat_dirty_since = 0.0
         self._chat_last_call = 0.0
@@ -2491,6 +2493,8 @@ class MainWindow(QMainWindow):
         self.cfg["chat_region"] = [x, y, w, h]
         save_config(self.cfg)
         self._chat_baseline = None
+        self._chat_fired_sig = None
+        self._chat_empty_streak = 0
         self._chat_dirty_sig = None
         self._chat_dirty_since = 0.0
         log.info("chat_region -> %d,%d %dx%d", x, y, w, h)
@@ -2514,6 +2518,8 @@ class MainWindow(QMainWindow):
         else:
             self._chat_poll_timer.stop()
             self._chat_baseline = None
+            self._chat_fired_sig = None
+            self._chat_empty_streak = 0
             self._chat_dirty_sig = None
             self._chat_dirty_since = 0.0
 
@@ -2521,6 +2527,8 @@ class MainWindow(QMainWindow):
         self._chat_lines = []
         self._chat_seen.clear()
         self._chat_baseline = None
+        self._chat_fired_sig = None
+        self._chat_empty_streak = 0
         self._chat_dirty_sig = None
         self._chat_dirty_since = 0.0
         self._chat_busy = False
@@ -2611,11 +2619,10 @@ class MainWindow(QMainWindow):
             return
         if now - self._chat_last_call < 4.0:
             return
-        if self._fire_chat_ocr():
-            self._chat_baseline = sig
+        if self._fire_chat_ocr(sig):
             self._chat_dirty_sig = None
 
-    def _fire_chat_ocr(self):
+    def _fire_chat_ocr(self, sig=None):
         region = self._chat_region()
         key = self._current_key()
         if not region or not key or self._chat_busy:
@@ -2640,6 +2647,7 @@ class MainWindow(QMainWindow):
         self._chat_seq += 1
         seq = self._chat_seq
         self._chat_busy = True
+        self._chat_fired_sig = sig
         self._chat_last_call = time.time()
         log.info("chat ocr request #%d crop=%dx%d %.0fKB", seq, w, h, len(png) / 1024.0)
         worker = ChatOcrThread(
@@ -2655,9 +2663,27 @@ class MainWindow(QMainWindow):
         if not self.running:
             return
         if msgs is None:
+            # 失败（超时/503/限流/解析失败）不能消费掉这一帧的基线：
+            # 保留旧基线，图片没变时下一轮（至少隔 4 秒）会自动重试，不会让这条消息永远漏翻
+            self._chat_fired_sig = None
+            self._chat_dirty_sig = None
+            self._chat_dirty_since = 0.0
             log.warning("chat ocr failed: %s", err[:200])
             return
-        # 聊天区镜像“当前聊天框里还看得见的消息”：消息被顶掉/聊天框清空后，旧行（包括测试时输入的内容）自动消失
+        # 镜像“当前聊天框里还看得见的消息”；合法空结果先容忍一次（防止模型偶发漏读把刚显示的消息清掉）
+        if msgs == [] and self._chat_lines and self._chat_empty_streak < 1:
+            self._chat_fired_sig = None
+            self._chat_empty_streak += 1
+            self._chat_dirty_sig = None
+            self._chat_dirty_since = 0.0
+            log.info("chat ocr empty (keeping previous lines, will retry)")
+            return
+        if self._chat_fired_sig is not None:
+            self._chat_baseline = self._chat_fired_sig
+        self._chat_fired_sig = None
+        self._chat_dirty_sig = None
+        self._chat_dirty_since = 0.0
+        self._chat_empty_streak = 0
         new_lines = []
         for m in msgs:
             if not isinstance(m, dict):
@@ -2670,6 +2696,7 @@ class MainWindow(QMainWindow):
                 self._chat_seen.append(src)
                 log.info("chat msg: %s => %s", src[:70], dst[:90])
             new_lines.append(f"[聊天] {dst}")
+        log.info("chat ocr ok #%s: %d msgs", seq, len(new_lines))
         if len(new_lines) > 8:
             new_lines = new_lines[-8:]
         if new_lines == self._chat_lines:
